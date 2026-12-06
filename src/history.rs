@@ -1,0 +1,161 @@
+//! Past conversations, read back from Claude Code's own transcript files
+//! (`<claude config>/projects/<folder>/<session id>.jsonl`), so switching to an
+//! old session shows its messages, tool calls and thinking as they were.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::claude::{self, Item};
+use crate::timeline::Entry;
+
+/// At most this many entries are loaded (the most recent ones).
+const MAX_ENTRIES: usize = 300;
+
+/// Claude Code's config folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+fn claude_home() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+        return Some(PathBuf::from(d));
+    }
+    directories::BaseDirs::new().map(|d| d.home_dir().join(".claude"))
+}
+
+/// The transcript file of `session_id`, searched in every project folder.
+pub fn transcript_path(session_id: &str) -> Option<PathBuf> {
+    find_in(&claude_home()?.join("projects"), session_id)
+}
+
+fn find_in(projects: &Path, session_id: &str) -> Option<PathBuf> {
+    // Guard against path tricks: ids are uuid-like.
+    if session_id.is_empty() || !session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let file = format!("{session_id}.jsonl");
+    std::fs::read_dir(projects).ok()?.flatten().map(|d| d.path().join(&file)).find(|p| p.is_file())
+}
+
+/// Whether a user message's text is something the user typed (not a
+/// command wrapper, system reminder or other injected text).
+fn is_typed_prompt(t: &str) -> bool {
+    let t = t.trim_start();
+    !t.is_empty() && !t.starts_with('<') && !t.starts_with("Caveat:")
+}
+
+/// Entries for one transcript line.
+pub fn parse_transcript_line(line: &str) -> Vec<Entry> {
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+    if v.get("isSidechain").and_then(Value::as_bool) == Some(true) || v.get("isMeta").and_then(Value::as_bool) == Some(true) {
+        return Vec::new();
+    }
+    match v.get("type").and_then(Value::as_str) {
+        Some("user") => {
+            let content = v.pointer("/message/content");
+            let typed = match content {
+                Some(Value::String(t)) => Some(t.clone()),
+                Some(Value::Array(parts)) => {
+                    let t: Vec<&str> = parts
+                        .iter()
+                        .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .collect();
+                    (!t.is_empty()).then(|| t.join("\n"))
+                }
+                _ => None,
+            };
+            if let Some(t) = typed.filter(|t| is_typed_prompt(t)) {
+                return vec![Entry::User(t.trim().to_string())];
+            }
+            to_entries(claude::parse_line(line).items)
+        }
+        Some("assistant") => to_entries(claude::parse_line(line).items),
+        _ => Vec::new(),
+    }
+}
+
+fn to_entries(items: Vec<Item>) -> Vec<Entry> {
+    items
+        .into_iter()
+        // Old screenshots aren't worth decoding; the tool row says one was taken.
+        .filter(|i| !matches!(i, Item::Screenshot(_)))
+        .map(Entry::from)
+        .collect()
+}
+
+/// The last assistant text before each prompt (and at the end) is that
+/// turn's answer; show it like a live run's result.
+fn mark_answers(entries: &mut [Entry]) {
+    let mut i = entries.len();
+    let mut answered = false;
+    while i > 0 {
+        i -= 1;
+        match &entries[i] {
+            Entry::User(_) => answered = false,
+            Entry::Text(t) if !answered => {
+                entries[i] = Entry::Result { text: t.clone(), meta: String::new(), is_error: false };
+                answered = true;
+            }
+            Entry::Tool { .. } if !answered => answered = true, // turn ended on a tool: no answer text
+            _ => {}
+        }
+    }
+}
+
+/// The conversation of `session_id`, or `None` if its transcript isn't found.
+pub fn load(session_id: &str) -> Option<Vec<Entry>> {
+    let text = std::fs::read_to_string(transcript_path(session_id)?).ok()?;
+    Some(from_transcript(&text))
+}
+
+pub fn from_transcript(text: &str) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = text.lines().flat_map(parse_transcript_line).collect();
+    mark_answers(&mut entries);
+    if entries.len() > MAX_ENTRIES {
+        entries.drain(..entries.len() - MAX_ENTRIES);
+    }
+    entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T: &str = r#"{"type":"session-owner","sessionId":"s"}
+{"type":"user","message":{"role":"user","content":"메모장 열어줘"},"sessionId":"s"}
+{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"먼저 화면을 본다"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"열어볼게요."},{"type":"tool_use","name":"mcp__pc__open","input":{"target":"notepad"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"opened"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"메모장을 **열었습니다**."}]}}
+{"type":"user","isMeta":true,"message":{"content":"<system-reminder>x</system-reminder>"}}
+{"type":"user","message":{"content":"<command-name>/clear</command-name>"}}
+{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"subagent"}]}}
+{"type":"user","message":{"content":[{"type":"text","text":"고마워"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"천만에요"}]}}"#;
+
+    #[test]
+    fn transcript_becomes_conversation() {
+        let e = from_transcript(T);
+        assert_eq!(
+            e,
+            vec![
+                Entry::User("메모장 열어줘".into()),
+                Entry::Thinking("먼저 화면을 본다".into()),
+                Entry::Text("열어볼게요.".into()),
+                Entry::Tool { name: "열기".into(), detail: "notepad".into() },
+                Entry::Result { text: "메모장을 **열었습니다**.".into(), meta: String::new(), is_error: false },
+                Entry::User("고마워".into()),
+                Entry::Result { text: "천만에요".into(), meta: String::new(), is_error: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_transcript_in_any_project_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("C--Users-me-작업");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("abc-123.jsonl"), T).unwrap();
+        assert_eq!(find_in(dir.path(), "abc-123"), Some(proj.join("abc-123.jsonl")));
+        assert_eq!(find_in(dir.path(), "nope"), None);
+        assert_eq!(find_in(dir.path(), "../abc-123"), None, "no path tricks");
+    }
+}

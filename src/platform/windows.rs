@@ -1,0 +1,405 @@
+use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSLLHOOKSTRUCT,
+    SetWindowsHookExW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+};
+
+use super::{InputEdge, next_synthetic};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub fn no_console(cmd: &mut std::process::Command) {
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+pub fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: plain Win32 call with no pointers; failure is ignored.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+/// Whether the latest mouse-button / key event on the desktop was injected
+/// (`SendInput` and friends). Written only by the low-level hooks.
+static LAST_INPUT_INJECTED: AtomicBool = AtomicBool::new(false);
+static GUARD_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Install `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks that record whether input was
+/// injected. Must run on a thread that pumps messages for the app's lifetime
+/// (the eframe/winit UI thread). The hooks are never removed. Idempotent.
+pub fn input_guard_install() -> anyhow::Result<()> {
+    if GUARD_INSTALLED.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    // SAFETY: the callbacks are 'static functions; a null module handle is valid
+    // for low-level hooks whose procedure lives in the calling process.
+    let (mouse, keyboard) = unsafe {
+        (
+            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), std::ptr::null_mut(), 0),
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), std::ptr::null_mut(), 0),
+        )
+    };
+    if mouse.is_null() || keyboard.is_null() {
+        let e = std::io::Error::last_os_error();
+        anyhow::bail!("입력 감시 훅 설치 실패 (mouse: {}, keyboard: {}): {e}", !mouse.is_null(), !keyboard.is_null());
+    }
+    Ok(())
+}
+
+pub fn last_input_was_synthetic() -> bool {
+    LAST_INPUT_INJECTED.load(Ordering::SeqCst)
+}
+
+fn record(edge: InputEdge, injected: bool) {
+    let prev = LAST_INPUT_INJECTED.load(Ordering::SeqCst);
+    LAST_INPUT_INJECTED.store(next_synthetic(prev, edge, injected), Ordering::SeqCst);
+}
+
+unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && lparam != 0 {
+        let edge = match wparam as u32 {
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => InputEdge::Press,
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => InputEdge::Release,
+            _ => InputEdge::Other,
+        };
+        if edge != InputEdge::Other {
+            // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
+            let flags = unsafe { (*(lparam as *const MSLLHOOKSTRUCT)).flags };
+            record(edge, flags & LLMHF_INJECTED != 0);
+        }
+    }
+    // SAFETY: forwarding the unchanged hook arguments.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && lparam != 0 {
+        let edge = match wparam as u32 {
+            WM_KEYDOWN | WM_SYSKEYDOWN => InputEdge::Press,
+            WM_KEYUP | WM_SYSKEYUP => InputEdge::Release,
+            _ => InputEdge::Other,
+        };
+        if edge != InputEdge::Other {
+            // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
+            let flags = unsafe { (*(lparam as *const KBDLLHOOKSTRUCT)).flags };
+            record(edge, flags & LLKHF_INJECTED != 0);
+        }
+    }
+    // SAFETY: forwarding the unchanged hook arguments.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// Open a file with the default handler via explorer; does not wait.
+pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
+    let mut cmd = std::process::Command::new("explorer");
+    cmd.arg(path);
+    no_console(&mut cmd);
+    cmd.spawn().map(|_| ())
+}
+
+/// PATHEXT extensions in order (default `.COM;.EXE;.BAT;.CMD`).
+pub(super) fn path_exts() -> Vec<String> {
+    let v = std::env::var("PATHEXT").unwrap_or_default();
+    let exts: Vec<String> = v.split(';').map(str::trim).filter(|e| e.starts_with('.')).map(String::from).collect();
+    if exts.is_empty() {
+        [".COM", ".EXE", ".BAT", ".CMD"].iter().map(|s| s.to_string()).collect()
+    } else {
+        exts
+    }
+}
+
+pub(super) fn is_executable(p: &std::path::Path) -> bool {
+    p.is_file()
+}
+
+/// A Job Object holding a spawned process and everything it starts.
+pub struct ProcGroup {
+    job: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: a job handle is a kernel object handle, usable from any thread.
+unsafe impl Send for ProcGroup {}
+// SAFETY: as above; the Win32 job APIs are thread-safe.
+unsafe impl Sync for ProcGroup {}
+
+impl Drop for ProcGroup {
+    fn drop(&mut self) {
+        // SAFETY: `job` is a handle we own; closing it with KILL_ON_JOB_CLOSE
+        // still set terminates the job (`group_release` clears that first).
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.job);
+        }
+    }
+}
+
+/// Nothing to prepare on Windows; the job is attached after spawn.
+pub fn group_prepare(_cmd: &mut std::process::Command) {}
+
+fn set_kill_on_close(job: windows_sys::Win32::Foundation::HANDLE, on: bool) -> bool {
+    use windows_sys::Win32::System::JobObjects::{
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    if on {
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    }
+    // SAFETY: `info` is a valid JOBOBJECT_EXTENDED_LIMIT_INFORMATION of the given size.
+    unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) != 0
+    }
+}
+
+/// Put `child` into a new kill-on-close Job Object. Processes it starts from
+/// now on join the job too.
+pub fn group_attach(child: &std::process::Child) -> std::io::Result<ProcGroup> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    // SAFETY: null attributes and name are valid (unnamed job, default security).
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let group = ProcGroup { job };
+    if !set_kill_on_close(job, true) {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both handles are valid for the duration of the call.
+    if unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as _) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(group)
+}
+
+/// Terminate every process in the job.
+pub fn group_kill(g: &ProcGroup) {
+    // SAFETY: `g.job` is a valid job handle.
+    unsafe {
+        windows_sys::Win32::System::JobObjects::TerminateJobObject(g.job, 1);
+    }
+}
+
+/// Let survivors outlive the job handle (e.g. an app Claude opened on purpose).
+pub fn group_release(g: &ProcGroup) {
+    set_kill_on_close(g.job, false);
+}
+
+/// Process ids currently in the job (test helper).
+#[cfg(test)]
+pub(crate) fn group_pids(g: &ProcGroup) -> Vec<u32> {
+    use windows_sys::Win32::System::JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject};
+    #[repr(C)]
+    struct List {
+        assigned: u32,
+        listed: u32,
+        ids: [usize; 64],
+    }
+    let mut list = List { assigned: 0, listed: 0, ids: [0; 64] };
+    // SAFETY: `list` matches JOBOBJECT_BASIC_PROCESS_ID_LIST with room for 64 ids.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            g.job,
+            JobObjectBasicProcessIdList,
+            &mut list as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<List>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Vec::new();
+    }
+    list.ids[..list.listed.min(64) as usize].iter().map(|&p| p as u32).collect()
+}
+
+/// A handle to process `pid` that can be waited on and named (test helper).
+#[cfg(test)]
+pub(crate) fn open_for_wait(pid: u32) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+    // SAFETY: plain Win32 call; a non-null result is a handle we own.
+    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    // SAFETY: `h` is a fresh, owned process handle.
+    (!h.is_null()).then(|| unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(h as _) })
+}
+
+/// Whether the process behind `h` exits within `ms` (test helper).
+#[cfg(test)]
+pub(crate) fn wait_exited(h: &std::os::windows::io::OwnedHandle, ms: u32) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    // SAFETY: `h` is a valid process handle with SYNCHRONIZE access.
+    unsafe { WaitForSingleObject(h.as_raw_handle() as _, ms) == WAIT_OBJECT_0 }
+}
+
+/// Full image path of the process behind `h` (test helper).
+#[cfg(test)]
+pub(crate) fn process_image(h: &std::os::windows::io::OwnedHandle) -> String {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` has room for `len` UTF-16 units; `h` has QUERY_LIMITED_INFORMATION.
+    let ok = unsafe { QueryFullProcessImageNameW(h.as_raw_handle() as _, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
+    if ok == 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+// ---------- screen and windows (for the built-in MCP server) ----------
+
+/// Make this process see physical pixels, so screenshots and enigo's
+/// absolute mouse coordinates agree on high-DPI displays.
+pub fn set_dpi_aware() {
+    use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+    // SAFETY: plain Win32 call; failure (already set) is harmless.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// Capture the primary monitor as RGBA: (width, height, pixels).
+pub fn capture_primary() -> anyhow::Result<(u32, u32, Vec<u8>)> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    // SAFETY: every handle is created, used and released within this block;
+    // the buffer is sized for the 32-bit top-down DIB requested from GetDIBits.
+    unsafe {
+        let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        anyhow::ensure!(w > 0 && h > 0, "화면 크기를 알 수 없습니다");
+        let screen = GetDC(std::ptr::null_mut());
+        anyhow::ensure!(!screen.is_null(), "화면 DC를 얻을 수 없습니다");
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp as _);
+        let ok = BitBlt(mem, 0, 0, w, h, screen, 0, 0, SRCCOPY | CAPTUREBLT) != 0;
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h; // top-down
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        SelectObject(mem, old);
+        let lines = if ok { GetDIBits(mem, bmp, 0, h as u32, buf.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS) } else { 0 };
+        DeleteObject(bmp as _);
+        DeleteDC(mem);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        anyhow::ensure!(lines == h, "화면을 캡처할 수 없습니다");
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2); // BGRA → RGBA
+            px[3] = 255;
+        }
+        Ok((w as u32, h as u32, buf))
+    }
+}
+
+fn window_title(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    let mut buf = [0u16; 512];
+    // SAFETY: buffer length passed matches the buffer.
+    let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn visible_windows() -> Vec<(windows_sys::Win32::Foundation::HWND, String)> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible};
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> windows_sys::core::BOOL {
+        // SAFETY: lparam is the &mut Vec passed below, alive for the EnumWindows call.
+        let out = unsafe { &mut *(lparam as *mut Vec<(HWND, String)>) };
+        if unsafe { IsWindowVisible(hwnd) } != 0 {
+            let t = window_title(hwnd);
+            if !t.trim().is_empty() {
+                out.push((hwnd, t));
+            }
+        }
+        1
+    }
+    let mut out: Vec<(HWND, String)> = Vec::new();
+    // SAFETY: the callback only touches `out` through lparam during this call.
+    unsafe { EnumWindows(Some(collect), &mut out as *mut _ as LPARAM) };
+    out
+}
+
+/// Titles of visible top-level windows, front to back.
+pub fn list_windows() -> anyhow::Result<Vec<String>> {
+    Ok(visible_windows().into_iter().map(|(_, t)| t).collect())
+}
+
+/// Bring the first window whose title contains `needle` (case-insensitive)
+/// to the front; returns its full title.
+pub fn focus_window(needle: &str) -> anyhow::Result<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    let n = needle.to_lowercase();
+    let (hwnd, title) = visible_windows()
+        .into_iter()
+        .find(|(_, t)| t.to_lowercase().contains(&n))
+        .ok_or_else(|| anyhow::anyhow!("제목에 '{needle}'이(가) 들어간 창이 없습니다"))?;
+    // SAFETY: hwnd came from EnumWindows just now.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(hwnd) == 0 {
+            anyhow::bail!("'{title}' 창을 앞으로 가져오지 못했습니다 (작업 표시줄에서 클릭해 보세요)");
+        }
+    }
+    Ok(title)
+}
+
+/// The foreground window if it belongs to another process (as an opaque handle).
+pub fn foreground_other_window() -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain Win32 calls on the current foreground window.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        (pid != std::process::id()).then_some(hwnd as isize)
+    }
+}
+
+/// Bring a window from `foreground_other_window` back to the front.
+pub fn set_foreground(handle: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
+    let hwnd = handle as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: IsWindow guards against a handle that has gone away meanwhile.
+    unsafe { IsWindow(hwnd) != 0 && SetForegroundWindow(hwnd) != 0 }
+}
+
+/// Primary monitor size in physical pixels (after `set_dpi_aware`).
+pub fn screen_size() -> anyhow::Result<(u32, u32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    // SAFETY: plain Win32 call.
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    anyhow::ensure!(w > 0 && h > 0, "화면 크기를 알 수 없습니다");
+    Ok((w as u32, h as u32))
+}
+
+/// Command that reads UTF-8 text from stdin aloud with the Windows speech
+/// synthesizer, picking a Korean voice for Hangul text when one is installed.
+pub fn speech_command() -> std::process::Command {
+    const SCRIPT: &str = r#"[Console]::InputEncoding=[Text.Encoding]::UTF8;Add-Type -AssemblyName System.Speech;$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;$t=[Console]::In.ReadToEnd();if($t -match '[\uAC00-\uD7A3]'){$v=$s.GetInstalledVoices()|Where-Object{$_.VoiceInfo.Culture.Name -eq 'ko-KR'}|Select-Object -First 1;if($v){$s.SelectVoice($v.VoiceInfo.Name)}};$s.Speak($t)"#;
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT]);
+    no_console(&mut cmd);
+    cmd
+}

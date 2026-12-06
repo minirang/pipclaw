@@ -1,0 +1,97 @@
+# pipclaw 설정 예시 (모든 값이 기본값입니다).
+# 이 파일을 config.toml로 복사해 필요한 항목만 수정하세요. 생략한 항목은 기본값이 쓰입니다.
+
+# Claude Code CLI 실행 파일 경로. PATH에 claude.exe(네이티브 설치본)가 있으면 "claude" 그대로 두세요.
+# npm으로 설치된 claude.cmd(배치 파일)는 실행할 수 없습니다. 이 경우 네이티브 설치본을 설치하거나
+# .exe 경로를 직접 지정하세요. 예: claude_path = "C:/Users/me/.local/bin/claude.exe"
+claude_path = "claude"
+
+# 사용할 모델: "opus", "sonnet", "haiku" 또는 모델 ID. 비우면 Claude Code 기본값.
+model = ""
+
+# Claude를 실행할 작업 폴더. 비워두면 홈 폴더를 사용합니다.
+workdir = ""
+
+[ui]
+# PIP 창을 여닫는 전역 단축키
+hotkey = "Alt+Space"
+# 실행 중인 작업을 어디서든 즉시 멈추는 단축키 (비우면 끔)
+stop_hotkey = "Ctrl+Alt+Q"
+# 창 너비 (200 ~ 1200)
+width = 440.0
+# 창 불투명도 (0.2 ~ 1.0)
+opacity = 0.95
+# Claude의 최종 답변을 소리로 읽어줍니다
+speak_results = false
+# 테마: "dark" 또는 "light"
+theme = "dark"
+# 창 위치는 직접 쓰지 않아도 됩니다. 창을 옮기면 자동 저장됩니다.
+# position = [100.0, 100.0]
+
+[security]
+# 기본 규칙 버전. 직접 바꾸지 마세요.
+rules_version = 2
+# 차단되었을 때 Claude에게 돌려주는 메시지
+deny_message = "사용자가 보안상의 이유로 이 작업을 차단했습니다. 같은 작업을 다시 시도하지 말고, 목적을 달성할 수 있는 더 안전한 대안을 찾아 진행하세요. 대안이 없다면 그 이유를 설명하세요."
+# 승인 팝업 대기 시간(초). 이 시간이 지나면 거부로 처리됩니다.
+approval_timeout_secs = 280
+# 허용 패턴 (정규식). block/ask보다 우선하지 않으며, 어디에도 걸리지 않은 작업은 원래 허용됩니다.
+allow = []
+
+# 무조건 차단할 패턴 (정규식, "<도구이름> <명령/경로>"에 대해 대소문자 무시로 검사)
+block = [
+  # 홈/루트 전체 재귀 삭제 (rm -rf /tmp/x 같은 경우는 제외)
+  '\brm\s+(-[a-z]+\s+)*-[a-z]*r[a-z]*\s+(-[a-z]+\s+)*(/|~|\$HOME)(\s|/?\*|$)',
+  '\bformat(\.com)?\s+[a-z]:',
+  '\b(diskpart|bcdedit)\b',
+  # 디스크/파티션 초기화 (PowerShell)
+  '\b(format-volume|clear-disk|initialize-disk|remove-partition)\b',
+  '\bvssadmin\s+delete\b',
+  '''\breg(\.exe)?\s+delete\s+["']?hk''',
+  # 내려받은 내용을 곧바로 셸에 파이프로 실행
+  '\b(iwr|irm|curl|wget|invoke-webrequest|invoke-restmethod)\b[^|]*\|\s*(iex|invoke-expression|sh|bash|pwsh|powershell)\b',
+  # 시스템 폴더 안의 삭제
+  '\bremove-item\b.*[a-z]:\\(windows|program files|programdata)\b',
+]
+
+# 사용자 승인을 받아야 하는 패턴 (정규식)
+ask = [
+  # 삭제 명령
+  '\b(rm|rmdir|rd|ri|del|erase)\s',
+  '\bremove-item\b',
+  # 위험한 git 작업
+  '\bgit\s+push\b.*\s(--force\S*|-f)(\s|$)',
+  '\bgit\s+reset\s+--hard\b',
+  '\bgit\s+clean\s+-[a-z]*f',
+  # 패키지 설치/제거
+  '\b(npm|pnpm|yarn)\s+(install|i|add|uninstall|remove)\b',
+  '\bpip3?\s+(install|uninstall)\b',
+  '\bcargo\s+install\b',
+  '\b(winget|choco|scoop)\s+(install|uninstall)\b',
+  # 프로세스, 서비스, 예약 작업, 전원, 레지스트리
+  '\b(taskkill|shutdown)\b',
+  '\b(stop-process|stop-service|restart-computer|set-executionpolicy)\b',
+  '\bsc(\.exe)?\s+(stop|delete|config|create)\b',
+  '\bschtasks\b.*/(create|delete|change)\b',
+  '\breg(\.exe)?\s+add\b',
+  # 민감한 파일 (SSH 키, .env, AWS 자격 증명)
+  '[\\/]\.ssh[\\/]',
+  '\bid_(rsa|ed25519|ecdsa)\b',
+  '(^|[\s\\/])\.env(\.\w+)?(\s|$)',
+  '[\\/]\.aws[\\/]credentials',
+  # 시스템 폴더에 쓰기
+  '^(write|edit|notebookedit) [a-z]:\\(windows|program files|programdata)',
+  # 화면 제어: 실행 창(Win+R)/고급 메뉴(Win+X), 경로로 프로그램·스크립트 실행
+  '^mcp__pc__key\s+(win|meta|super|cmd)\+(r|x)$',
+  '^mcp__pc__open\s+\S*\.(exe|bat|cmd|ps1|msi|vbs|reg|lnk)\b',
+]
+
+[stt]
+# 받아쓰기에 쓸 whisper 명령 템플릿. {model}은 아래 model, {wav}는 녹음 파일로 치환됩니다.
+# 비워두면 stt 기능이 꺼집니다.
+whisper_cmd = ""
+# 예: whisper_cmd = '"C:/tools/whisper/whisper-cli.exe" -m {model} -f {wav} -nt -l ko'
+# whisper 모델 파일 경로 (예: "C:/tools/whisper/ggml-base.bin")
+model = ""
+# --seconds를 생략했을 때의 기본 녹음 시간(초)
+record_seconds = 8
