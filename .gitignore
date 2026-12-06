@@ -1,5 +1,4 @@
 /target
-CLAUDE.md
 # personal settings (pipclaw reads %APPDATA%\pipclaw or the folder of pipclaw.exe)
 /config.toml
 /state.toml
