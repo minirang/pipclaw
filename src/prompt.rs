@@ -33,7 +33,7 @@ pipclaw --action"));
     #[test]
     fn has_three_rules() {
         let p = agent_prompt(Path::new("x"));
-        for k in ["--action", "stt", "안전한"] {
+        for k in ["--action", "stt", "safer way"] {
             assert!(p.contains(k));
         }
     }

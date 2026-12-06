@@ -32,10 +32,18 @@ pub struct ProcGroup {
     pgid: libc::pid_t,
 }
 
-/// Start the child in its own process group so the whole tree can be killed.
+/// Start the child in its own process group so the whole tree can be killed,
+/// and have it killed if pipclaw itself dies (no orphaned agent).
 pub fn group_prepare(cmd: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
     cmd.process_group(0);
+    // SAFETY: prctl is async-signal-safe; nothing else runs between fork and exec here.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
 }
 
 pub fn group_attach(child: &std::process::Child) -> std::io::Result<ProcGroup> {
@@ -55,18 +63,6 @@ pub fn group_release(_g: &ProcGroup) {}
 
 pub fn set_dpi_aware() {}
 
-pub fn capture_primary() -> anyhow::Result<(u32, u32, Vec<u8>)> {
-    anyhow::bail!("화면 캡처는 아직 Windows에서만 지원합니다")
-}
-
-pub fn list_windows() -> anyhow::Result<Vec<String>> {
-    anyhow::bail!("창 목록은 아직 Windows에서만 지원합니다")
-}
-
-pub fn focus_window(_needle: &str) -> anyhow::Result<String> {
-    anyhow::bail!("창 전환은 아직 Windows에서만 지원합니다")
-}
-
 pub fn foreground_other_window() -> Option<isize> {
     None
 }
@@ -75,13 +71,77 @@ pub fn set_foreground(_handle: isize) -> bool {
     false
 }
 
-pub fn screen_size() -> anyhow::Result<(u32, u32)> {
-    anyhow::bail!("화면 크기는 아직 Windows에서만 지원합니다")
-}
-
 /// Command that reads text from stdin aloud (espeak-ng).
 pub fn speech_command() -> std::process::Command {
     let mut cmd = std::process::Command::new("espeak-ng");
     cmd.arg("--stdin");
     cmd
+}
+
+/// Displays from `xrandr --listmonitors`, primary first; one display the size
+/// of a full capture when xrandr isn't available (e.g. Wayland).
+pub fn monitors() -> anyhow::Result<Vec<super::Monitor>> {
+    if let Ok(out) = std::process::Command::new("xrandr").arg("--listmonitors").output()
+        && out.status.success()
+    {
+        let mut list = super::parse_xrandr_monitors(&String::from_utf8_lossy(&out.stdout));
+        if !list.is_empty() {
+            super::sort_monitors(&mut list);
+            return Ok(list);
+        }
+    }
+    let (w, h, _) = capture_full()?;
+    Ok(vec![super::Monitor { x: 0, y: 0, w, h, primary: true }])
+}
+
+/// Whole-desktop screenshot via the first available tool: grim (Wayland),
+/// maim or ImageMagick `import` (X11). Returns (width, height, RGBA).
+fn capture_full() -> anyhow::Result<(u32, u32, Vec<u8>)> {
+    let tools: [(&str, &[&str]); 3] = [("grim", &["-"]), ("maim", &[]), ("import", &["-window", "root", "png:-"])];
+    for (tool, args) in tools {
+        if let Ok(out) = std::process::Command::new(tool).args(args).output()
+            && out.status.success()
+            && !out.stdout.is_empty()
+        {
+            return crate::screen::decode_png(&out.stdout);
+        }
+    }
+    anyhow::bail!("no screenshot tool found: install grim (Wayland), maim or ImageMagick (X11)")
+}
+
+/// Capture one display as RGBA (`m.w * m.h * 4` bytes).
+pub fn capture(m: &super::Monitor) -> anyhow::Result<Vec<u8>> {
+    let (w, h, full) = capture_full()?;
+    Ok(super::crop_rgba(&full, w, h, m.x, m.y, m.w, m.h))
+}
+
+/// Not available here; callers fall back to the input library.
+pub fn move_cursor(_x: i32, _y: i32) -> anyhow::Result<()> {
+    anyhow::bail!("unsupported")
+}
+
+/// Titles of visible windows via `wmctrl -l`.
+pub fn list_windows() -> anyhow::Result<Vec<String>> {
+    let out = std::process::Command::new("wmctrl")
+        .arg("-l")
+        .output()
+        .map_err(|_| anyhow::anyhow!("listing windows needs wmctrl (X11)"))?;
+    anyhow::ensure!(out.status.success(), "wmctrl failed");
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.splitn(4, char::is_whitespace).filter(|s| !s.is_empty()).nth(3).map(|t| t.trim().to_string()))
+        .filter(|t| !t.is_empty())
+        .collect())
+}
+
+/// Bring the first window whose title contains `needle` to the front (wmctrl).
+pub fn focus_window(needle: &str) -> anyhow::Result<String> {
+    let n = needle.to_lowercase();
+    let title = list_windows()?
+        .into_iter()
+        .find(|t| t.to_lowercase().contains(&n))
+        .ok_or_else(|| anyhow::anyhow!("no window title contains '{needle}'"))?;
+    let ok = std::process::Command::new("wmctrl").args(["-a", &title]).status().is_ok_and(|s| s.success());
+    anyhow::ensure!(ok, "could not bring '{title}' to the front");
+    Ok(title)
 }

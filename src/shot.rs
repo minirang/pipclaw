@@ -58,40 +58,40 @@ pub fn prepare(app: &mut App) {
     // Sample data only: nothing here touches real files.
     let now = crate::config::now_secs();
     app.state.sessions.clear();
-    app.state.remember("old-2", "메모장으로 회의록 정리", "C:/Users/me", now - 86400 * 2);
-    app.state.remember("old-1", "브라우저에서 환율 확인", "C:/Users/me", now - 3600 * 3);
+    app.state.remember("old-2", "Meeting notes in Notepad", "C:/Users/me", now - 86400 * 2);
+    app.state.remember("old-1", "Exchange rate in the browser", "C:/Users/me", now - 3600 * 3);
     app.state.session_id = None;
     let tool = |n: &str, d: &str| Entry::Tool { name: n.into(), detail: d.into() };
     let run_log = vec![
-        Entry::User("(예시) 다운로드 폴더에서 지난주 PDF만 '정리' 폴더로 옮겨줘".into()),
-        Entry::Text("다운로드 폴더를 확인하고 지난주에 받은 PDF를 찾아볼게요.".into()),
+        Entry::User("(sample) Move last week's PDFs in Downloads into a 'Sorted' folder".into()),
+        Entry::Text("I'll look in Downloads for PDFs from last week.".into()),
         tool("Bash", "Get-ChildItem ~/Downloads -Filter *.pdf | Where LastWriteTime -gt (Get-Date).AddDays(-7)"),
-        tool("Bash", "New-Item -ItemType Directory ~/Downloads/정리 -Force"),
-        tool("Bash", "Move-Item ~/Downloads/*.pdf ~/Downloads/정리/"),
+        tool("Bash", "New-Item -ItemType Directory ~/Downloads/Sorted -Force"),
+        tool("Bash", "Move-Item ~/Downloads/*.pdf ~/Downloads/Sorted/"),
     ];
     match demo.as_str() {
-        "typing" => app.input = "메모장 열고 오늘 할 일 정리해줘".into(),
+        "typing" => app.input = "Open Notepad and list my tasks for today".into(),
         "running" => {
-            app.state.remember("3f9a2c71-demo", "(예시) PDF 정리", "C:/Users/me", now - 30);
+            app.state.remember("3f9a2c71-demo", "(sample) Sort PDFs", "C:/Users/me", now - 30);
             app.log = run_log;
             app.mode = Mode::Running;
             app.set_run_started(ago(14));
         }
         "done" => {
-            app.state.remember("3f9a2c71-demo", "(예시) PDF 정리", "C:/Users/me", now - 30);
+            app.state.remember("3f9a2c71-demo", "(sample) Sort PDFs", "C:/Users/me", now - 30);
             app.log = run_log;
             app.log.push(Entry::Result {
-                text: "PDF **4개**를 `정리` 폴더로 옮겼습니다.\n\n| 파일 | 크기 |\n|---|---|\n| 견적서.pdf | 120KB |\n| 영수증_1129.pdf | 48KB |\n\n- 원본은 삭제하지 않았습니다\n- 중복 파일은 건너뛰었습니다".into(),
-                meta: "18.4초 · 4턴 · $0.031".into(),
+                text: "Moved **4 PDFs** into `Sorted`.\n\n| File | Size |\n|---|---|\n| quote.pdf | 120KB |\n| receipt_1129.pdf | 48KB |\n\n- Nothing was deleted\n- Duplicates were skipped".into(),
+                meta: "18.4s · 4 turns · $0.031".into(),
                 is_error: false,
             });
             app.mode = Mode::Done;
             app.set_run_took(Duration::from_millis(18_400));
         }
         "approval" => {
-            app.state.remember("3f9a2c71-demo", "(예시) PDF 정리", "C:/Users/me", now - 30);
+            app.state.remember("3f9a2c71-demo", "(sample) Sort PDFs", "C:/Users/me", now - 30);
             app.log = vec![
-                Entry::User("빌드 폴더 정리하고 main에 강제로 푸시해줘".into()),
+                Entry::User("(sample) Clean the build folder and force-push to main".into()),
                 tool("Bash", "cargo clean"),
                 tool("Bash", "git push --force origin main"),
             ];
@@ -107,28 +107,23 @@ pub fn prepare(app: &mut App) {
         }
         "settings" => app.show_settings = true,
         "history" => {
-            app.state.remember("old-1", "브라우저에서 환율 확인", "C:/Users/me", now - 3600 * 3);
+            app.state.remember("old-1", "Exchange rate in the browser", "C:/Users/me", now - 3600 * 3);
             app.log = crate::history::from_transcript(concat!(
-                r#"{"type":"user","message":{"content":"(예시) 브라우저에서 오늘 달러 환율 확인해줘"}}"#, "
-",
-                r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"검색 엔진에서 환율을 보면 된다. 로그인은 필요 없다."}]}}"#, "
-",
-                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"WebSearch","input":{"query":"USD KRW 환율"}}]}}"#, "
-",
-                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"오늘 **1달러 = 1,385원** 안팎입니다.\n\n- 어제보다 4원 올랐어요\n- 은행 고시 환율은 조금 다를 수 있어요"}]}}"#, "
-",
-                r#"{"type":"user","message":{"content":"(예시) 엔화는?"}}"#, "
-",
-                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"100엔에 약 **915원**입니다."}]}}"#
+                r#"{"type":"user","message":{"content":"(sample) Check today's dollar exchange rate in the browser"}}"#, "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"A web search is enough; no login needed."}]}}"#, "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"WebSearch","input":{"query":"USD EUR exchange rate"}}]}}"#, "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Today **1 USD = 0.92 EUR** or so.\n\n- Up 0.3% from yesterday\n- Bank rates can differ slightly"}]}}"#, "\n",
+                r#"{"type":"user","message":{"content":"(sample) And the yen?"}}"#, "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"About **151 JPY** per dollar."}]}}"#
             ));
             app.mode = Mode::Done;
         }
         "computer" => {
-            app.state.remember("3f9a2c71-demo", "(예시) PDF 정리", "C:/Users/me", now - 30);
+            app.state.remember("3f9a2c71-demo", "(sample) Sort PDFs", "C:/Users/me", now - 30);
             app.log = vec![
-                Entry::User("메모장 열어서 오늘 회의 요약 적고 바탕화면에 저장해줘".into()),
-                tool("열기", "notepad"),
-                tool("화면 보기", ""),
+                Entry::User("(sample) Write today's meeting summary in Notepad and save it to the desktop".into()),
+                tool("Open", "notepad"),
+                tool("Screenshot", ""),
             ];
             // A stand-in desktop: a gradient with a white "window".
             let (w, h) = (1280u32, 720u32);
@@ -143,20 +138,20 @@ pub fn prepare(app: &mut App) {
             }
             let png = crate::screen::png_bytes(&px, w, h).expect("encode");
             app.push_screenshot(&png);
-            app.log.push(tool("클릭", "(640, 300)"));
-            app.log.push(tool("입력", "12/6 회의 요약: 배포 일정 확정, QA 2일 추가"));
-            app.log.push(tool("키", "ctrl+s"));
+            app.log.push(tool("Click", "(640, 300)"));
+            app.log.push(tool("Type", "12/6 summary: release date fixed, 2 more QA days"));
+            app.log.push(tool("Key", "ctrl+s"));
             app.mode = Mode::Running;
             app.set_run_started(ago(23));
         }
         "error" => {
             app.log = vec![
-                Entry::User("바탕화면 스크린샷 폴더 비워줘".into()),
+                Entry::User("(sample) Empty the screenshots folder on the desktop".into()),
                 tool("Bash", "Remove-Item C:\\Windows\\Temp\\* -Recurse"),
-                Entry::ToolError("사용자가 보안상의 이유로 이 작업을 차단했습니다. 같은 작업을 다시 시도하지 말고…".into()),
-                Entry::Notice("차단: Bash (remove-item … windows)".into()),
-                Entry::Text("시스템 폴더 대신 바탕화면의 Screenshots 폴더만 정리하겠습니다.".into()),
-                Entry::Error("claude 종료 코드 1".into()),
+                Entry::ToolError("The user blocked this action for security reasons. Do not try the same action again…".into()),
+                Entry::Notice("Blocked: Bash (remove-item … windows)".into()),
+                Entry::Text("I'll clean only the Screenshots folder on the desktop instead of a system folder.".into()),
+                Entry::Error("claude exited with code 1".into()),
             ];
             app.mode = Mode::Done;
         }

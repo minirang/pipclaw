@@ -1,97 +1,106 @@
-# pipclaw 설정 예시 (모든 값이 기본값입니다).
-# 이 파일을 config.toml로 복사해 필요한 항목만 수정하세요. 생략한 항목은 기본값이 쓰입니다.
+# pipclaw settings example (every value is the default).
+# Copy to config.toml and change only what you need; anything left out uses the default.
+# Most of these can also be changed in the app (gear icon).
 
-# Claude Code CLI 실행 파일 경로. PATH에 claude.exe(네이티브 설치본)가 있으면 "claude" 그대로 두세요.
-# npm으로 설치된 claude.cmd(배치 파일)는 실행할 수 없습니다. 이 경우 네이티브 설치본을 설치하거나
-# .exe 경로를 직접 지정하세요. 예: claude_path = "C:/Users/me/.local/bin/claude.exe"
+# Path of the Claude Code CLI. "claude" (or empty) finds it automatically: PATH, the native
+# installer's folder, then the copy inside Claude Desktop (newest version).
+# An npm-installed claude.cmd (batch file) cannot be used; point this at a claude.exe instead.
+# Example: claude_path = "C:/Users/me/.local/bin/claude.exe"
 claude_path = "claude"
 
-# 사용할 모델: "opus", "sonnet", "haiku" 또는 모델 ID. 비우면 Claude Code 기본값.
+# Model: "opus", "sonnet", "haiku" or a model id. Empty uses Claude Code's default.
 model = ""
 
-# Claude를 실행할 작업 폴더. 비워두면 홈 폴더를 사용합니다.
+# Extra flags for every claude run, e.g. ["--effort", "high"] or ["--add-dir", "D:/data"].
+# Flags pipclaw sets itself (--settings, --resume, --output-format, ...) are refused.
+extra_args = []
+
+# Extra MCP servers for every run: paths to MCP config files or JSON strings.
+mcp_configs = []
+
+# Folder Claude works in. Empty means the home folder.
 workdir = ""
 
 [ui]
-# PIP 창을 여닫는 전역 단축키
+# Global hotkey that shows/hides the window
 hotkey = "Alt+Space"
-# 실행 중인 작업을 어디서든 즉시 멈추는 단축키 (비우면 끔)
+# Global hotkey that stops a running task at once (empty turns it off)
 stop_hotkey = "Ctrl+Alt+Q"
-# 창 너비 (200 ~ 1200)
+# Window width (200 to 1200)
 width = 440.0
-# 창 불투명도 (0.2 ~ 1.0)
+# Window opacity (0.2 to 1.0)
 opacity = 0.95
-# Claude의 최종 답변을 소리로 읽어줍니다
+# Read Claude's final answers aloud
 speak_results = false
-# 테마: "dark" 또는 "light"
+# Theme: "dark" or "light"
 theme = "dark"
-# 창 위치는 직접 쓰지 않아도 됩니다. 창을 옮기면 자동 저장됩니다.
+# The window position is saved automatically when you move the window.
 # position = [100.0, 100.0]
 
 [security]
-# 기본 규칙 버전. 직접 바꾸지 마세요.
+# Version of the built-in rules. Do not change.
 rules_version = 2
-# 차단되었을 때 Claude에게 돌려주는 메시지
-deny_message = "사용자가 보안상의 이유로 이 작업을 차단했습니다. 같은 작업을 다시 시도하지 말고, 목적을 달성할 수 있는 더 안전한 대안을 찾아 진행하세요. 대안이 없다면 그 이유를 설명하세요."
-# 승인 팝업 대기 시간(초). 이 시간이 지나면 거부로 처리됩니다.
+# Message returned to Claude when an action is blocked
+deny_message = "The user blocked this action for security reasons. Do not try the same action again; find a safer way to reach the goal and continue. If there is none, explain why."
+# Seconds to wait for an answer in the approval window; no answer means blocked.
 approval_timeout_secs = 280
-# 허용 패턴 (정규식). block/ask보다 우선하지 않으며, 어디에도 걸리지 않은 작업은 원래 허용됩니다.
+# Allow patterns (regex). They do not override block/ask; anything matching neither is allowed anyway.
 allow = []
 
-# 무조건 차단할 패턴 (정규식, "<도구이름> <명령/경로>"에 대해 대소문자 무시로 검사)
+# Always-blocked patterns (regex, case-insensitive, matched against "<tool name> <command/path/...>")
 block = [
-  # 홈/루트 전체 재귀 삭제 (rm -rf /tmp/x 같은 경우는 제외)
+  # recursive delete of / or home (not e.g. rm -rf /tmp/x)
   '\brm\s+(-[a-z]+\s+)*-[a-z]*r[a-z]*\s+(-[a-z]+\s+)*(/|~|\$HOME)(\s|/?\*|$)',
   '\bformat(\.com)?\s+[a-z]:',
   '\b(diskpart|bcdedit)\b',
-  # 디스크/파티션 초기화 (PowerShell)
+  # wiping disks or partitions (PowerShell)
   '\b(format-volume|clear-disk|initialize-disk|remove-partition)\b',
   '\bvssadmin\s+delete\b',
   '''\breg(\.exe)?\s+delete\s+["']?hk''',
-  # 내려받은 내용을 곧바로 셸에 파이프로 실행
+  # downloads piped straight into a shell
   '\b(iwr|irm|curl|wget|invoke-webrequest|invoke-restmethod)\b[^|]*\|\s*(iex|invoke-expression|sh|bash|pwsh|powershell)\b',
-  # 시스템 폴더 안의 삭제
+  # deleting inside system folders
   '\bremove-item\b.*[a-z]:\\(windows|program files|programdata)\b',
 ]
 
-# 사용자 승인을 받아야 하는 패턴 (정규식)
+# Patterns that need the user's approval (regex)
 ask = [
-  # 삭제 명령
+  # deleting
   '\b(rm|rmdir|rd|ri|del|erase)\s',
   '\bremove-item\b',
-  # 위험한 git 작업
+  # risky git
   '\bgit\s+push\b.*\s(--force\S*|-f)(\s|$)',
   '\bgit\s+reset\s+--hard\b',
   '\bgit\s+clean\s+-[a-z]*f',
-  # 패키지 설치/제거
+  # installing / removing packages
   '\b(npm|pnpm|yarn)\s+(install|i|add|uninstall|remove)\b',
   '\bpip3?\s+(install|uninstall)\b',
   '\bcargo\s+install\b',
   '\b(winget|choco|scoop)\s+(install|uninstall)\b',
-  # 프로세스, 서비스, 예약 작업, 전원, 레지스트리
+  # processes, services, scheduled tasks, power, registry
   '\b(taskkill|shutdown)\b',
   '\b(stop-process|stop-service|restart-computer|set-executionpolicy)\b',
   '\bsc(\.exe)?\s+(stop|delete|config|create)\b',
   '\bschtasks\b.*/(create|delete|change)\b',
   '\breg(\.exe)?\s+add\b',
-  # 민감한 파일 (SSH 키, .env, AWS 자격 증명)
+  # sensitive files (SSH keys, .env, AWS credentials)
   '[\\/]\.ssh[\\/]',
   '\bid_(rsa|ed25519|ecdsa)\b',
   '(^|[\s\\/])\.env(\.\w+)?(\s|$)',
   '[\\/]\.aws[\\/]credentials',
-  # 시스템 폴더에 쓰기
+  # writing into system folders
   '^(write|edit|notebookedit) [a-z]:\\(windows|program files|programdata)',
-  # 화면 제어: 실행 창(Win+R)/고급 메뉴(Win+X), 경로로 프로그램·스크립트 실행
+  # screen control: the Run dialog (Win+R) / power menu (Win+X), launching programs or scripts by path
   '^mcp__pc__key\s+(win|meta|super|cmd)\+(r|x)$',
   '^mcp__pc__open\s+\S*\.(exe|bat|cmd|ps1|msi|vbs|reg|lnk)\b',
 ]
 
 [stt]
-# 받아쓰기에 쓸 whisper 명령 템플릿. {model}은 아래 model, {wav}는 녹음 파일로 치환됩니다.
-# 비워두면 stt 기능이 꺼집니다.
+# Speech-to-text command (e.g. whisper.cpp). {model} is replaced by the model below,
+# {wav} by the recording. Empty turns voice input off.
 whisper_cmd = ""
-# 예: whisper_cmd = '"C:/tools/whisper/whisper-cli.exe" -m {model} -f {wav} -nt -l ko'
-# whisper 모델 파일 경로 (예: "C:/tools/whisper/ggml-base.bin")
+# Example: whisper_cmd = '"C:/tools/whisper/whisper-cli.exe" -m {model} -f {wav} -nt'
+# Model file for the command above (e.g. "C:/tools/whisper/ggml-base.bin")
 model = ""
-# --seconds를 생략했을 때의 기본 녹음 시간(초)
+# Default recording length in seconds
 record_seconds = 8

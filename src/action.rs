@@ -33,7 +33,7 @@ const NAMED: &[&str] = &[
 pub fn parse_combo(s: &str) -> anyhow::Result<(Vec<Modifier>, KeyName)> {
     let lower = s.trim().to_lowercase();
     if lower.is_empty() {
-        bail!("빈 키 조합입니다");
+        bail!("empty key combo");
     }
     let parts: Vec<&str> = lower.split('+').collect();
     let (key, mods) = parts.split_last().expect("split yields at least one part");
@@ -44,11 +44,11 @@ pub fn parse_combo(s: &str) -> anyhow::Result<(Vec<Modifier>, KeyName)> {
             "shift" => Modifier::Shift,
             "alt" => Modifier::Alt,
             "meta" | "win" | "super" | "cmd" => Modifier::Meta,
-            other => bail!("알 수 없는 modifier: '{other}'"),
+            other => bail!("unknown modifier: '{other}'"),
         });
     }
     if key.is_empty() {
-        bail!("키가 없습니다: '{s}'");
+        bail!("no key in combo: '{s}'");
     }
     if let Some(name) = NAMED.iter().find(|n| **n == *key) {
         return Ok((modifiers, KeyName::Named(name)));
@@ -56,13 +56,13 @@ pub fn parse_combo(s: &str) -> anyhow::Result<(Vec<Modifier>, KeyName)> {
     if let Some(num) = key.strip_prefix('f').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
         return match num.parse::<u8>() {
             Ok(n) if (1..=24).contains(&n) => Ok((modifiers, KeyName::F(n))),
-            _ => Err(anyhow!("지원하지 않는 기능 키: '{key}'")),
+            _ => Err(anyhow!("unsupported function key: '{key}'")),
         };
     }
     let mut chars = key.chars();
     match (chars.next(), chars.next()) {
         (Some(c), None) => Ok((modifiers, KeyName::Char(c))),
-        _ => Err(anyhow!("알 수 없는 키: '{key}'")),
+        _ => Err(anyhow!("unknown key: '{key}'")),
     }
 }
 
@@ -145,7 +145,7 @@ pub fn run_action(args: Vec<String>) -> i32 {
     match ipc::request(&platform::socket_name(), &Request::ActionCheck, Duration::from_secs(2)) {
         Ok(Response::ActionCheck { allowed: true }) | Err(_) => {}
         Ok(_) => {
-            eprintln!("승인 대기 중에는 OS 제어를 할 수 없습니다");
+            eprintln!("OS control is not allowed while an approval is pending");
             return 3;
         }
     }
@@ -162,7 +162,7 @@ pub fn run_action(args: Vec<String>) -> i32 {
 }
 
 fn execute(cmd: ActionCmd, combo: Option<(Vec<Modifier>, KeyName)>) -> anyhow::Result<()> {
-    let mut enigo = Enigo::new(&Settings::default()).context("입력 장치를 초기화할 수 없습니다")?;
+    let mut enigo = Enigo::new(&Settings::default()).context("cannot initialize keyboard/mouse input")?;
     match cmd {
         ActionCmd::Type { text } => enigo.text(&text)?,
         ActionCmd::Key { .. } => {
@@ -171,7 +171,7 @@ fn execute(cmd: ActionCmd, combo: Option<(Vec<Modifier>, KeyName)>) -> anyhow::R
         }
         ActionCmd::Click { button, x, y } => {
             if let (Some(x), Some(y)) = (x, y) {
-                enigo.move_mouse(x, y, Coordinate::Abs)?;
+                move_pointer(&mut enigo, x, y)?;
             }
             let b = match button {
                 MouseButton::Left => Button::Left,
@@ -180,7 +180,7 @@ fn execute(cmd: ActionCmd, combo: Option<(Vec<Modifier>, KeyName)>) -> anyhow::R
             };
             enigo.button(b, Direction::Click)?;
         }
-        ActionCmd::Move { x, y } => enigo.move_mouse(x, y, Coordinate::Abs)?,
+        ActionCmd::Move { x, y } => move_pointer(&mut enigo, x, y)?,
         ActionCmd::Stt { .. } => unreachable!("stt is handled before execute"),
     }
     Ok(())
@@ -191,7 +191,7 @@ fn execute(cmd: ActionCmd, combo: Option<(Vec<Modifier>, KeyName)>) -> anyhow::R
 pub fn os_control_allowed() -> anyhow::Result<()> {
     match ipc::request(&platform::socket_name(), &Request::ActionCheck, Duration::from_secs(2)) {
         Ok(Response::ActionCheck { allowed: true }) | Err(_) => Ok(()),
-        Ok(_) => bail!("승인 대기 중에는 OS 제어를 할 수 없습니다. 사용자의 응답을 기다리세요"),
+        Ok(_) => bail!("OS control is not allowed while an approval is pending; wait for the user to answer"),
     }
 }
 
@@ -219,7 +219,7 @@ pub fn perform(input: Input) -> anyhow::Result<()> {
         Input::Key(c) => Some(parse_combo(c)?),
         _ => None,
     };
-    let mut enigo = Enigo::new(&Settings::default()).context("입력 장치를 초기화할 수 없습니다")?;
+    let mut enigo = Enigo::new(&Settings::default()).context("cannot initialize keyboard/mouse input")?;
     match input {
         Input::Type(t) => enigo.text(&t)?,
         Input::Key(_) => {
@@ -228,7 +228,7 @@ pub fn perform(input: Input) -> anyhow::Result<()> {
         }
         Input::Click { at, button, double } => {
             if let Some((x, y)) = at {
-                enigo.move_mouse(x, y, Coordinate::Abs)?;
+                move_pointer(&mut enigo, x, y)?;
                 std::thread::sleep(Duration::from_millis(30));
             }
             let b = match button {
@@ -242,13 +242,22 @@ pub fn perform(input: Input) -> anyhow::Result<()> {
                 enigo.button(b, Direction::Click)?;
             }
         }
-        Input::Move(x, y) => enigo.move_mouse(x, y, Coordinate::Abs)?,
+        Input::Move(x, y) => move_pointer(&mut enigo, x, y)?,
         Input::Scroll { at, amount } => {
             if let Some((x, y)) = at {
-                enigo.move_mouse(x, y, Coordinate::Abs)?;
+                move_pointer(&mut enigo, x, y)?;
             }
             enigo.scroll(amount, enigo::Axis::Vertical)?;
         }
+    }
+    Ok(())
+}
+
+/// Move to virtual-screen coordinates. The platform call reaches every
+/// display; enigo's absolute moves are relative to the primary one only.
+fn move_pointer(enigo: &mut Enigo, x: i32, y: i32) -> anyhow::Result<()> {
+    if platform::move_cursor(x, y).is_err() {
+        enigo.move_mouse(x, y, Coordinate::Abs)?;
     }
     Ok(())
 }

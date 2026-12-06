@@ -12,16 +12,45 @@ use serde_json::Value;
 
 use crate::platform;
 
+/// Everything that goes on one claude command line.
+#[derive(Debug, Default, Clone)]
+pub struct RunArgs<'a> {
+    pub prompt: &'a str,
+    /// Model alias or id; empty means claude's default.
+    pub model: Option<&'a str>,
+    /// Session to continue.
+    pub resume: Option<&'a str>,
+    /// `--settings` JSON (our hook).
+    pub settings: Option<&'a str>,
+    /// `--mcp-config` values: our server first, then the user's extra ones.
+    pub mcp_configs: Vec<String>,
+    pub system_prompt: Option<&'a str>,
+    /// User-configured extra flags (checked by `check_extra_args`).
+    pub extra: &'a [String],
+}
+
+/// Flags pipclaw sets itself; extra args may not override them, or the run
+/// would lose its stream, session handling or security hook.
+const RESERVED_FLAGS: &[&str] = &[
+    "-p", "--print", "--output-format", "--input-format", "--verbose", "--settings", "--resume", "-r",
+    "--continue", "-c", "--mcp-config", "--append-system-prompt", "--system-prompt", "--model", "--",
+];
+
+/// Reject extra claude args that would break how pipclaw drives claude.
+pub fn check_extra_args(extra: &[String]) -> anyhow::Result<()> {
+    for a in extra {
+        let flag = a.split('=').next().unwrap_or(a);
+        anyhow::ensure!(
+            !RESERVED_FLAGS.contains(&flag),
+            "extra_args may not contain {flag}: pipclaw sets it itself (use the model or mcp_configs settings instead)"
+        );
+    }
+    Ok(())
+}
+
 /// `-p --output-format stream-json --verbose [options] -- <prompt>`. The prompt
 /// comes last after `--` so one starting with `-` is not parsed as an option.
-pub fn build_args(
-    prompt: &str,
-    model: Option<&str>,
-    resume: Option<&str>,
-    settings_json: Option<&str>,
-    mcp_config: Option<&str>,
-    system_prompt: Option<&str>,
-) -> Vec<String> {
+pub fn build_args(r: &RunArgs) -> Vec<String> {
     // `--thinking-display summarized`: without it Claude Code asks the API to
     // omit thinking text in print mode, and only empty thinking blocks arrive.
     let mut a: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose", "--thinking-display", "summarized"]
@@ -29,19 +58,23 @@ pub fn build_args(
         .map(|s| s.to_string())
         .collect();
     for (flag, val) in [
-        ("--model", model.filter(|m| !m.trim().is_empty())),
-        ("--resume", resume),
-        ("--settings", settings_json),
-        ("--mcp-config", mcp_config),
-        ("--append-system-prompt", system_prompt),
+        ("--model", r.model.filter(|m| !m.trim().is_empty())),
+        ("--resume", r.resume),
+        ("--settings", r.settings),
+        ("--append-system-prompt", r.system_prompt),
     ] {
         if let Some(v) = val {
             a.push(flag.to_string());
             a.push(v.to_string());
         }
     }
+    if !r.mcp_configs.is_empty() {
+        a.push("--mcp-config".to_string());
+        a.extend(r.mcp_configs.iter().cloned());
+    }
+    a.extend(r.extra.iter().cloned());
     a.push("--".to_string());
-    a.push(prompt.to_string());
+    a.push(r.prompt.to_string());
     a
 }
 
@@ -81,31 +114,31 @@ fn pc_tool(tool: &str, input: &Value) -> Option<(String, String)> {
     let n = |k: &str| input.get(k).and_then(Value::as_f64).map(|v| format!("{v:.0}")).unwrap_or_else(|| "?".into());
     let at = || if input.get("x").is_some() { format!("({}, {})", n("x"), n("y")) } else { String::new() };
     let (label, detail) = match tool {
-        "screenshot" => ("화면 보기", String::new()),
+        "screenshot" => ("Screenshot", String::new()),
         "click" => {
             let mut d = at();
             if input.get("double").and_then(Value::as_bool) == Some(true) {
-                d.push_str(" 더블");
+                d.push_str(" double");
             }
             match input.get("button").and_then(Value::as_str) {
-                Some("right") => d.push_str(" 오른쪽"),
-                Some("middle") => d.push_str(" 가운데"),
+                Some("right") => d.push_str(" right"),
+                Some("middle") => d.push_str(" middle"),
                 _ => {}
             }
-            ("클릭", d)
+            ("Click", d)
         }
-        "move" => ("이동", at()),
-        "scroll" => ("스크롤", format!("{} {}", n("amount"), at()).trim().to_string()),
-        "type" => ("입력", truncate_chars(&s("text"), 80)),
-        "key" => ("키", s("combo")),
-        "list_windows" => ("창 목록", String::new()),
-        "focus_window" => ("창 전환", s("title")),
-        "open" => ("열기", truncate_chars(&s("target"), 80)),
-        "wait" => ("대기", format!("{}ms", n("ms"))),
-        "speak" => ("말하기", truncate_chars(&s("text"), 80)),
+        "move" => ("Move", at()),
+        "scroll" => ("Scroll", format!("{} {}", n("amount"), at()).trim().to_string()),
+        "type" => ("Type", truncate_chars(&s("text"), 80)),
+        "key" => ("Key", s("combo")),
+        "list_windows" => ("Windows", String::new()),
+        "focus_window" => ("Focus", s("title")),
+        "open" => ("Open", truncate_chars(&s("target"), 80)),
+        "wait" => ("Wait", format!("{}ms", n("ms"))),
+        "speak" => ("Speak", truncate_chars(&s("text"), 80)),
         "listen" => {
-            let src = if s("source") == "system" { "PC 소리" } else { "마이크" };
-            ("듣기", format!("{src} {}초", input.get("seconds").and_then(Value::as_u64).unwrap_or(8)))
+            let src = if s("source") == "system" { "PC sound" } else { "mic" };
+            ("Listen", format!("{src} {}s", input.get("seconds").and_then(Value::as_u64).unwrap_or(8)))
         }
         other => return Some((other.to_string(), truncate_chars(&input.to_string(), 80))),
     };
@@ -131,14 +164,14 @@ pub struct ResultMeta {
 }
 
 impl ResultMeta {
-    /// e.g. "12.3초 · 3턴 · $0.042"; empty when nothing is known.
+    /// e.g. "12.3s · 3 turns · $0.042"; empty when nothing is known.
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
         if let Some(s) = self.secs {
-            parts.push(format!("{s:.1}초"));
+            parts.push(format!("{s:.1}s"));
         }
         if let Some(t) = self.turns {
-            parts.push(format!("{t}턴"));
+            parts.push(format!("{t} {}", if t == 1 { "turn" } else { "turns" }));
         }
         if let Some(c) = self.cost_usd {
             parts.push(format!("${c:.3}"));
@@ -162,6 +195,58 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     let mut t: String = s.chars().take(max).collect();
     t.push('…');
     t
+}
+
+/// A known reason a run failed, recognized from claude's result or stderr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// Plan usage or rate limit; `resets_in` seconds when claude said so.
+    UsageLimit { resets_in: Option<u64> },
+    /// Not logged in, or the credentials were rejected.
+    Auth,
+    /// The API is overloaded or had a server error.
+    Overloaded,
+    /// No connection to the API.
+    Network,
+}
+
+impl Problem {
+    pub fn message(&self) -> String {
+        match self {
+            Problem::UsageLimit { resets_in: Some(s) } => {
+                format!("Usage limit reached. It resets in about {}h {}m; try again then.", s / 3600, s % 3600 / 60)
+            }
+            Problem::UsageLimit { resets_in: None } => "Usage limit reached. Try again later.".into(),
+            Problem::Auth => "Claude Code is not logged in. Run `claude` in a terminal once and sign in.".into(),
+            Problem::Overloaded => "Claude's servers are busy right now. Try again in a minute.".into(),
+            Problem::Network => "Could not reach Claude. Check the internet connection.".into(),
+        }
+    }
+}
+
+/// Recognize why a run failed from its result text or stderr. `now` is unix
+/// seconds, for reset times given as a timestamp (`...limit reached|1765000000`).
+pub fn diagnose(text: &str, now: u64) -> Option<Problem> {
+    let t = text.to_lowercase();
+    let has = |ps: &[&str]| ps.iter().any(|p| t.contains(p));
+    if has(&["usage limit", "limit reached", "hit your limit", "rate limit", "rate_limit", "status 429", "error 429", "too many requests"]) {
+        let resets_in = text
+            .split('|')
+            .nth(1)
+            .and_then(|s| s.trim().chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u64>().ok())
+            .map(|at| at.saturating_sub(now));
+        return Some(Problem::UsageLimit { resets_in });
+    }
+    if has(&["invalid api key", "/login", "not logged in", "authentication_error", "oauth token", "status 401", "error 401"]) {
+        return Some(Problem::Auth);
+    }
+    if has(&["overloaded", "status 529", "error 529", "api error: 5", "internal server error"]) {
+        return Some(Problem::Overloaded);
+    }
+    if has(&["econnrefused", "enotfound", "etimedout", "network error", "fetch failed", "unable to connect", "connection error"]) {
+        return Some(Problem::Network);
+    }
+    None
 }
 
 pub fn is_stale_session_error(stderr: &str) -> bool {
@@ -306,10 +391,10 @@ fn is_batch_file(p: &Path) -> bool {
 pub fn check_program(claude_path: &str, resolved: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     match resolved {
         None => anyhow::bail!(
-            "claude 실행 파일을 찾을 수 없습니다 ({claude_path}). Claude Code를 설치하거나 config.toml의 claude_path를 지정하세요"
+            "cannot find the claude executable ({claude_path}). Install Claude Code or set claude_path in the settings"
         ),
         Some(p) if is_batch_file(&p) => anyhow::bail!(
-            "claude가 npm 배치 파일({})로 설치되어 있어 실행할 수 없습니다. 네이티브 설치본(claude.exe)을 설치하거나 config.toml의 claude_path에 .exe 경로를 지정하세요",
+            "claude is installed as an npm batch file ({}), which cannot be run with pipclaw's arguments. Install the native claude.exe or set claude_path to an .exe",
             p.display()
         ),
         Some(p) => Ok(p),
@@ -340,7 +425,7 @@ pub fn locate_claude(claude_path: &str) -> anyhow::Result<PathBuf> {
     match on_path {
         Some(p) => check_program(claude_path, Some(p)),
         None => anyhow::bail!(
-            "claude를 찾을 수 없습니다. Claude Desktop을 설치하거나, PowerShell에서 `irm https://claude.ai/install.ps1 | iex`로 Claude Code를 설치하세요. 다른 위치라면 설정에서 경로를 지정하세요"
+            "cannot find claude. Install Claude Desktop, or install Claude Code with `irm https://claude.ai/install.ps1 | iex` in PowerShell. If it is somewhere else, set the path in the settings"
         ),
     }
 }
@@ -391,7 +476,7 @@ pub fn spawn(
     notify: impl Fn() + Send + Sync + 'static,
 ) -> anyhow::Result<RunHandle> {
     if !workdir.is_dir() {
-        anyhow::bail!("작업 폴더(workdir)를 찾을 수 없습니다: {}", workdir.display());
+        anyhow::bail!("the working folder (workdir) does not exist: {}", workdir.display());
     }
     let program = locate_claude(claude_path)?;
     let mut cmd = Command::new(&program);
@@ -407,13 +492,13 @@ pub fn spawn(
     platform::group_prepare(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
         anyhow::anyhow!(
-            "claude 실행 실패 ({}): {e}. config.toml의 claude_path를 지정하세요",
+            "cannot start claude ({}): {e}. Set claude_path in the settings",
             program.display()
         )
     })?;
     // Without a group, kill falls back to the direct child only.
     let group = platform::group_attach(&child)
-        .map_err(|e| eprintln!("프로세스 그룹 설정 실패: {e}"))
+        .map_err(|e| eprintln!("could not set up the process group: {e}"))
         .ok();
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
@@ -457,21 +542,40 @@ mod tests {
     #[test]
     fn args_new_session() {
         assert_eq!(
-            build_args("hi", None, None, None, None, None),
+            build_args(&RunArgs { prompt: "hi", ..Default::default() }),
             vec!["-p", "--output-format", "stream-json", "--verbose", "--thinking-display", "summarized", "--", "hi"]
         );
     }
     #[test]
     fn args_full() {
-        let a = build_args("hi", Some("opus"), Some("s1"), Some("{}"), Some("{m}"), Some("SYS"));
+        let extra = vec!["--effort".to_string(), "high".to_string()];
+        let a = build_args(&RunArgs {
+            prompt: "hi",
+            model: Some("opus"),
+            resume: Some("s1"),
+            settings: Some("{}"),
+            mcp_configs: vec!["{m}".into(), "C:/x.json".into()],
+            system_prompt: Some("SYS"),
+            extra: &extra,
+        });
         assert_eq!(
             &a[6..],
-            &["--model", "opus", "--resume", "s1", "--settings", "{}", "--mcp-config", "{m}", "--append-system-prompt", "SYS", "--", "hi"]
+            &[
+                "--model", "opus", "--resume", "s1", "--settings", "{}", "--append-system-prompt", "SYS",
+                "--mcp-config", "{m}", "C:/x.json", "--effort", "high", "--", "hi"
+            ]
         );
     }
     #[test]
+    fn extra_args_cannot_override_reserved_flags() {
+        assert!(check_extra_args(&["--effort".into(), "high".into(), "--add-dir".into(), "D:/x".into()]).is_ok());
+        for bad in ["--settings", "--output-format=json", "-p", "--resume", "--"] {
+            assert!(check_extra_args(&[bad.to_string()]).is_err(), "{bad}");
+        }
+    }
+    #[test]
     fn args_dash_prompt_is_last_after_separator() {
-        let a = build_args("-rf 지워줘", Some(" "), Some("s1"), None, None, None);
+        let a = build_args(&RunArgs { prompt: "-rf 지워줘", model: Some(" "), resume: Some("s1"), ..Default::default() });
         assert_eq!(&a[a.len() - 2..], &["--", "-rf 지워줘"]);
         assert_eq!(a.iter().filter(|x| *x == "--").count(), 1);
     }
@@ -479,12 +583,12 @@ mod tests {
     fn refuses_npm_batch_shim() {
         for p in [r"C:\Users\me\AppData\Roaming\npm\claude.cmd", r"C:\x\CLAUDE.CMD", r"C:\x\claude.Bat"] {
             let e = check_program("claude", Some(PathBuf::from(p))).unwrap_err().to_string();
-            assert!(e.contains("배치 파일") && e.contains("claude.exe") && e.contains("claude_path"), "{e}");
+            assert!(e.contains("batch file") && e.contains("claude.exe") && e.contains("claude_path"), "{e}");
         }
         let ok = check_program("claude", Some(PathBuf::from(r"C:\x\claude.exe"))).unwrap();
         assert_eq!(ok, PathBuf::from(r"C:\x\claude.exe"));
         let e = check_program("claude", None).unwrap_err().to_string();
-        assert!(e.contains("claude_path") && e.contains("찾을 수 없습니다"), "{e}");
+        assert!(e.contains("claude_path") && e.contains("cannot find"), "{e}");
     }
     #[test]
     fn auto_paths() {
@@ -539,10 +643,10 @@ mod tests {
     }
     #[test]
     fn summarizes_text_and_joins_multiple() {
-        let l = parse_line(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"안녕"},{"type":"tool_use","name":"Read","input":{"file_path":"a.rs"}}]}}"#);
+        let l = parse_line(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello"},{"type":"tool_use","name":"Read","input":{"file_path":"a.rs"}}]}}"#);
         assert_eq!(
             l.items,
-            vec![Item::Text("안녕".into()), Item::Tool { name: "Read".into(), detail: "a.rs".into() }]
+            vec![Item::Text("hello".into()), Item::Tool { name: "Read".into(), detail: "a.rs".into() }]
         );
     }
     #[test]
@@ -553,11 +657,11 @@ mod tests {
     #[test]
     fn result_line() {
         let l = parse_line(
-            r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":12345,"num_turns":3,"total_cost_usd":0.0421,"result":"완료","session_id":"s"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":12345,"num_turns":3,"total_cost_usd":0.0421,"result":"done","session_id":"s"}"#,
         );
         let Item::Result { text, meta, is_error } = &l.items[0] else { panic!("{l:?}") };
-        assert_eq!((text.as_str(), *is_error), ("완료", false));
-        assert_eq!(meta.summary(), "12.3초 · 3턴 · $0.042");
+        assert_eq!((text.as_str(), *is_error), ("done", false));
+        assert_eq!(meta.summary(), "12.3s · 3 turns · $0.042");
         assert!(l.is_result);
         assert_eq!(l.session_id.as_deref(), Some("s"));
     }
@@ -570,11 +674,11 @@ mod tests {
     #[test]
     fn pc_tools_get_friendly_labels() {
         let l = parse_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__pc__click","input":{"x":512.4,"y":300,"double":true}}]}}"#);
-        assert_eq!(l.items, vec![Item::Tool { name: "클릭".into(), detail: "(512, 300) 더블".into() }]);
-        let l = parse_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__pc__type","input":{"text":"안녕"}}]}}"#);
-        assert_eq!(l.items, vec![Item::Tool { name: "입력".into(), detail: "안녕".into() }]);
+        assert_eq!(l.items, vec![Item::Tool { name: "Click".into(), detail: "(512, 300) double".into() }]);
+        let l = parse_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__pc__type","input":{"text":"안녕 hello"}}]}}"#);
+        assert_eq!(l.items, vec![Item::Tool { name: "Type".into(), detail: "안녕 hello".into() }]);
         let l = parse_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__pc__screenshot","input":{}}]}}"#);
-        assert_eq!(l.items, vec![Item::Tool { name: "화면 보기".into(), detail: String::new() }]);
+        assert_eq!(l.items, vec![Item::Tool { name: "Screenshot".into(), detail: String::new() }]);
     }
     #[test]
     fn screenshot_results_become_images() {
@@ -590,14 +694,14 @@ mod tests {
     #[test]
     fn tool_errors_are_shown() {
         let l = parse_line(
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":[{"type":"text","text":"사용자가 보안상의 이유로 차단"}]}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":[{"type":"text","text":"The user blocked this action"}]}]}}"#,
         );
-        assert_eq!(l.items, vec![Item::ToolError("사용자가 보안상의 이유로 차단".into())]);
+        assert_eq!(l.items, vec![Item::ToolError("The user blocked this action".into())]);
     }
     #[test]
     fn result_meta_summary_skips_unknowns() {
         assert_eq!(ResultMeta::default().summary(), "");
-        assert_eq!(ResultMeta { turns: Some(1), ..Default::default() }.summary(), "1턴");
+        assert_eq!(ResultMeta { turns: Some(1), ..Default::default() }.summary(), "1 turn");
     }
     #[test]
     fn invalid_json_shown_raw() {
@@ -610,6 +714,21 @@ mod tests {
         assert_eq!(t.chars().count(), 121);
         assert!(t.ends_with('…'));
         assert_eq!(truncate_chars("abc", 3), "abc");
+    }
+    #[test]
+    fn diagnoses_common_failures() {
+        let now = 1_000_000;
+        assert_eq!(
+            diagnose("Claude AI usage limit reached|1007200", now),
+            Some(Problem::UsageLimit { resets_in: Some(7200) })
+        );
+        assert_eq!(diagnose("You've hit your limit · resets 3pm", now), Some(Problem::UsageLimit { resets_in: None }));
+        assert_eq!(diagnose("API Error: 429 rate_limit_error", now), Some(Problem::UsageLimit { resets_in: None }));
+        assert_eq!(diagnose("Invalid API key · Please run /login", now), Some(Problem::Auth));
+        assert_eq!(diagnose("API Error: 529 {\"type\":\"overloaded_error\"}", now), Some(Problem::Overloaded));
+        assert_eq!(diagnose("Error: connect ECONNREFUSED", now), Some(Problem::Network));
+        assert_eq!(diagnose("The file was moved.", now), None);
+        assert!(Problem::UsageLimit { resets_in: Some(3900) }.message().contains("1h 5m"));
     }
     #[test]
     fn detects_stale_session_error() {

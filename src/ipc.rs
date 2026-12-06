@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use interprocess::local_socket::{
     GenericNamespaced, ListenerOptions, Stream, ToNsName, prelude::*,
 };
@@ -75,6 +75,26 @@ impl std::fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
+/// A request that reached the GUI but got no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoAnswer {
+    /// The GUI closed the connection (e.g. it was quit or crashed).
+    Closed,
+    /// The GUI did not answer in time.
+    TimedOut,
+}
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NoAnswer::Closed => "ipc connection closed without response",
+            NoAnswer::TimedOut => "ipc request timed out",
+        })
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
 fn connect(name: &str) -> anyhow::Result<Stream> {
     let ns = name.to_ns_name::<GenericNamespaced>()?;
     Stream::connect(ns).map_err(|e| ConnectError(e).into())
@@ -93,7 +113,11 @@ pub fn serve(
     let handler = Arc::new(handler);
     std::thread::spawn(move || {
         for conn in listener.incoming() {
-            let Ok(conn) = conn else { continue };
+            let Ok(conn) = conn else {
+                // Don't spin if the listener keeps failing.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            };
             let handler = Arc::clone(&handler);
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(conn);
@@ -135,14 +159,14 @@ pub fn request(name: &str, req: &Request, timeout: Duration) -> anyhow::Result<R
             let mut reader = BufReader::new(conn);
             match read_line_limited(&mut reader)? {
                 Some(l) => Ok(serde_json::from_str::<Response>(l.trim())?),
-                None => Err(anyhow!("ipc connection closed without response")),
+                None => Err(NoAnswer::Closed.into()),
             }
         };
         let _ = tx.send(exchange());
     });
     match rx.recv_timeout(timeout) {
         Ok(res) => res,
-        Err(_) => Err(anyhow!("ipc request timed out")),
+        Err(_) => Err(NoAnswer::TimedOut.into()),
     }
 }
 

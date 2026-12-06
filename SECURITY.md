@@ -1,17 +1,17 @@
-# 보안 정책
+# Security policy
 
-## 취약점 신고
+## Reporting a vulnerability
 
-보안 문제를 발견하면 공개 이슈나 GitHub의 비공개 보안 신고(Security Advisories)로 알려 주세요. 재현 방법과 영향 범위를 함께 적어 주시면 확인 후 답변드리겠습니다.
+If you find a security problem, report it through a public issue or GitHub's private security advisories. Please include how to reproduce it and what it affects; we will look into it and reply.
 
-보안 수정은 최신 버전에만 적용됩니다.
+Security fixes are made for the latest version only.
 
-## 사용 시 유의 사항
+## Things to keep in mind
 
-pipclaw는 AI가 사용자의 PC에서 명령을 실행하고 화면을 조작하게 하는 도구입니다. 내장된 보안 규칙과 승인 기능은 실수를 줄이기 위한 보조 장치일 뿐이며, 모든 위험을 막아 주지 않습니다. 중요한 데이터는 조심히 관리하고, 실행 결과는 직접 확인하세요.
+pipclaw lets an AI run commands and operate the screen on your PC. The built-in security rules and approvals are aids that reduce mistakes; they do not prevent every risk. Handle important data with care and check the results yourself.
 
-## 면책
+## Disclaimer
 
-이 소프트웨어는 [Apache License 2.0](LICENSE)에 따라 "있는 그대로(AS IS)" 제공되며, 어떠한 보증도 하지 않습니다. 사용으로 인해 발생한 데이터 손실, 시스템 손상, 계정 문제 등 모든 결과의 책임은 사용자에게 있습니다.
+This software is provided "AS IS" under the [Apache License 2.0](LICENSE), without warranties of any kind. You are responsible for everything that results from using it, including data loss, system damage and account problems.
 
-이 소프트웨어를 불법적이거나 타인에게 해를 끼치는 목적으로 사용하는 것을 절대 금지하며, 그러한 악용으로 생긴 결과에 대해 개발자는 책임지지 않습니다.
+Using this software for illegal purposes or to harm others is strictly prohibited, and the developers are not responsible for the consequences of such misuse.

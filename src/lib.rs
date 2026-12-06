@@ -13,6 +13,7 @@ pub mod prompt;
 pub mod mcp;
 pub mod screen;
 pub mod timeline;
+#[cfg(windows)]
 pub mod tray;
 pub mod ui;
 pub mod voice;

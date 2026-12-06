@@ -37,7 +37,7 @@ fn action_refused_while_approval_pending() {
     let (code, out, err) = run(&sock, &["move", "10", "10"]);
     assert_eq!(code, 3, "stderr: {err}");
     assert!(out.is_empty());
-    assert!(err.contains("승인 대기 중에는 OS 제어를 할 수 없습니다"), "{err}");
+    assert!(err.contains("not allowed while an approval is pending"), "{err}");
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn action_refused_on_unexpected_reply() {
     let (code, out, err) = run(&sock, &["type", ""]);
     assert_eq!(code, 3, "stdout: {out} stderr: {err}");
     assert!(out.is_empty());
-    assert!(err.contains("승인 대기 중에는 OS 제어를 할 수 없습니다"), "{err}");
+    assert!(err.contains("not allowed while an approval is pending"), "{err}");
 }
 
 #[test]

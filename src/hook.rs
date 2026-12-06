@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::claude::truncate_chars;
 use crate::config::Config;
-use crate::ipc::{self, ConnectError, Decision, Request, Response};
+use crate::ipc::{self, ConnectError, Decision, NoAnswer, Request, Response};
 use crate::platform;
 use crate::policy::{Policy, Verdict, match_text};
 
@@ -25,7 +25,7 @@ const NOTIFY_TIMEOUT: Duration = ipc::NOTIFY_TIMEOUT;
 /// Hard cap on the whole hook process (> MAX_APPROVAL_SECS + notify, < 300s).
 const WATCHDOG: Duration = Duration::from_secs(285);
 
-const ERROR_PREFIX: &str = "보안 훅 오류로 차단했습니다: ";
+const ERROR_PREFIX: &str = "Blocked because the security hook failed: ";
 
 pub fn output_json(decision: Decision, reason: &str) -> String {
     let decision = match decision {
@@ -79,18 +79,22 @@ fn ask(socket: &str, tool_name: &str, tool_input: &Value, rule: String, cfg: &Co
             Decision::Allow => (Decision::Allow, String::new()),
             Decision::Deny => (Decision::Deny, dm.clone()),
         },
-        Ok(_) => (Decision::Deny, format!("승인 응답이 올바르지 않아 차단했습니다. {dm}")),
+        Ok(_) => (Decision::Deny, format!("Blocked because the approval answer was invalid. {dm}")),
         Err(e) if e.downcast_ref::<ConnectError>().is_some() => (
             Decision::Deny,
-            format!("보안 승인 창(pipclaw GUI)이 실행 중이 아니어서 차단했습니다. {dm}"),
+            format!("Blocked because the approval window (pipclaw) is not running. {dm}"),
         ),
-        Err(_) => (Decision::Deny, format!("승인 대기 시간이 초과되어 차단했습니다. {dm}")),
+        Err(e) if e.downcast_ref::<NoAnswer>() == Some(&NoAnswer::Closed) => (
+            Decision::Deny,
+            format!("Blocked because the approval window closed before the user answered. {dm}"),
+        ),
+        Err(_) => (Decision::Deny, format!("Blocked because the user did not answer in time. {dm}")),
     }
 }
 
 fn evaluate(raw: &str) -> anyhow::Result<(Decision, String)> {
-    let v: Value = serde_json::from_str(raw).context("훅 입력이 올바른 JSON이 아닙니다")?;
-    let tool_name = v.get("tool_name").and_then(Value::as_str).context("훅 입력에 tool_name이 없습니다")?;
+    let v: Value = serde_json::from_str(raw).context("hook input is not valid JSON")?;
+    let tool_name = v.get("tool_name").and_then(Value::as_str).context("hook input has no tool_name")?;
     let tool_input = v.get("tool_input").cloned().unwrap_or(Value::Null);
     // Loaded fresh on every call so config edits apply immediately.
     let cfg = Config::load()?;
@@ -100,7 +104,7 @@ fn evaluate(raw: &str) -> anyhow::Result<(Decision, String)> {
         Verdict::Allow => (Decision::Allow, String::new()),
         Verdict::Block(rule) => {
             // Bounded so a stuck GUI cannot stall the hook.
-            ipc::notify_bounded(&socket, Request::Notify { text: format!("차단: {tool_name} ({rule})") }, NOTIFY_TIMEOUT);
+            ipc::notify_bounded(&socket, Request::Notify { text: format!("Blocked: {tool_name} ({rule})") }, NOTIFY_TIMEOUT);
             (Decision::Deny, cfg.security.deny_message.clone())
         }
         Verdict::Ask(rule) => ask(&socket, tool_name, &tool_input, rule, &cfg),
@@ -114,7 +118,7 @@ pub fn run_hook(mut stdin: impl Read, mut stdout: impl Write) {
         let mut raw = String::new();
         let res = stdin
             .read_to_string(&mut raw)
-            .context("훅 입력을 읽지 못했습니다")
+            .context("could not read the hook input")
             .and_then(|_| evaluate(&raw));
         res.unwrap_or_else(|e| (Decision::Deny, format!("{ERROR_PREFIX}{e:#}")))
     });
@@ -137,7 +141,7 @@ pub fn hook_main() {
     }
     std::thread::spawn(|| {
         std::thread::sleep(WATCHDOG);
-        let reason = format!("{ERROR_PREFIX}훅 처리 시간 초과");
+        let reason = format!("{ERROR_PREFIX}the hook took too long");
         emit(&format!("{}\n", output_json(Decision::Deny, &reason)));
         std::process::exit(0);
     });
@@ -182,7 +186,7 @@ mod tests {
         let v = parse(&guarded(|| panic!("boom")));
         assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
         assert!(
-            v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("보안 훅 오류")
+            v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("security hook failed")
         );
     }
 
@@ -198,7 +202,7 @@ mod tests {
             v["hookSpecificOutput"]["permissionDecisionReason"]
                 .as_str()
                 .unwrap()
-                .starts_with("보안 훅 오류로 차단했습니다: ")
+                .starts_with("Blocked because the security hook failed: ")
         );
     }
 

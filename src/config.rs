@@ -11,6 +11,11 @@ pub struct Config {
     pub claude_path: String,
     /// Claude model alias or id (`opus`, `sonnet`, `haiku`, …); empty = claude's default.
     pub model: String,
+    /// Extra flags for every claude run (e.g. `["--effort", "high"]`).
+    pub extra_args: Vec<String>,
+    /// Extra MCP server configs (file paths or JSON strings) for every run,
+    /// next to pipclaw's own screen-control server.
+    pub mcp_configs: Vec<String>,
     pub workdir: String,
     pub ui: UiConfig,
     pub security: SecurityConfig,
@@ -63,6 +68,8 @@ impl Default for Config {
         Self {
             claude_path: "claude".into(),
             model: String::new(),
+            extra_args: Vec::new(),
+            mcp_configs: Vec::new(),
             workdir: String::new(),
             ui: UiConfig::default(),
             security: SecurityConfig::default(),
@@ -82,7 +89,7 @@ impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
             rules_version: RULES_VERSION,
-            deny_message: "사용자가 보안상의 이유로 이 작업을 차단했습니다. 같은 작업을 다시 시도하지 말고, 목적을 달성할 수 있는 더 안전한 대안을 찾아 진행하세요. 대안이 없다면 그 이유를 설명하세요.".into(),
+            deny_message: "The user blocked this action for security reasons. Do not try the same action again; find a safer way to reach the goal and continue. If there is none, explain why.".into(),
             approval_timeout_secs: 280,
             block: DEFAULT_BLOCK.iter().map(|s| s.to_string()).collect(),
             ask: DEFAULT_ASK.iter().map(|s| s.to_string()).collect(),
@@ -235,6 +242,7 @@ impl Config {
     /// Policy compiles, hotkey parses, opacity 0.2..=1.0, width 200..=1200.
     pub fn validate(&self) -> Result<()> {
         crate::policy::Policy::new(&self.security)?;
+        crate::claude::check_extra_args(&self.extra_args)?;
         self.ui
             .hotkey
             .parse::<global_hotkey::hotkey::HotKey>()
@@ -374,7 +382,7 @@ mod tests {
         assert_eq!(c.ui.width, 440.0);
         assert_eq!(c.security.rules_version, RULES_VERSION);
         assert_eq!(c.security.approval_timeout_secs, 280);
-        assert!(c.security.deny_message.starts_with("사용자가 보안상의 이유로"));
+        assert!(c.security.deny_message.starts_with("The user blocked this action"));
         assert_eq!(c.stt.record_seconds, 8);
     }
 
@@ -584,13 +592,13 @@ ask = [\"mine\"]
     #[test]
     fn sessions_are_remembered_newest_first() {
         let mut s = State::default();
-        s.remember("a", "첫 대화", "C:/x", 10);
-        s.remember("b", "둘째", "C:/y", 20);
-        s.remember("a", "무시됨", "C:/z", 30);
+        s.remember("a", "first chat", "C:/x", 10);
+        s.remember("b", "second", "C:/y", 20);
+        s.remember("a", "ignored", "C:/z", 30);
         assert_eq!(s.session_id.as_deref(), Some("a"));
         assert_eq!(s.sessions.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         let a = s.current().unwrap();
-        assert_eq!((a.title.as_str(), a.cwd.as_str(), a.updated), ("첫 대화", "C:/x", 30));
+        assert_eq!((a.title.as_str(), a.cwd.as_str(), a.updated), ("first chat", "C:/x", 30));
         s.forget("a");
         assert_eq!(s.session_id, None);
         assert_eq!(s.sessions.len(), 1);

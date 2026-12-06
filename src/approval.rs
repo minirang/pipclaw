@@ -24,17 +24,17 @@ pub struct PendingApproval {
     expired: Arc<AtomicBool>,
 }
 
-/// Minimum time an approval must be the front item before `[허용]` counts,
+/// Minimum time an approval must be the front item before `[Allow]` counts,
 /// so a click aimed at the previous item cannot approve a new one.
 const ALLOW_CLICK_DELAY: Duration = Duration::from_millis(500);
 
-/// Whether an `[허용]` click is accepted. `synthetic` marks injected input
+/// Whether an `[Allow]` click is accepted. `synthetic` marks injected input
 /// (`platform::last_input_was_synthetic`); such clicks never approve.
 pub fn allow_click_accepted(shown_at: Instant, now: Instant, synthetic: bool) -> bool {
     !synthetic && now.saturating_duration_since(shown_at) >= ALLOW_CLICK_DELAY
 }
 
-/// Whether an `[허용]` activation came from real input: a primary pointer
+/// Whether an `[Allow]` activation came from real input: a primary pointer
 /// click or Enter/Space on the focused button. An AccessKit `Click` request
 /// (UI Automation `Invoke`, which produces no mouse/key event and so bypasses
 /// the injected-input hooks) never counts, even alongside other input.
@@ -50,7 +50,7 @@ pub struct ApprovalQueue {
     next_seq: u64,
     /// When the current front item became the front.
     shown_at: Option<Instant>,
-    /// Focus `[차단]` on the next render.
+    /// Focus `[Block]` on the next render.
     pub focus_deny: bool,
 }
 
@@ -77,7 +77,7 @@ impl ApprovalQueue {
         }
     }
 
-    /// Whether `[허용]` on the front item would be accepted now (ignoring
+    /// Whether `[Allow]` on the front item would be accepted now (ignoring
     /// injected input), so the button can look disabled until then.
     pub fn allow_ready(&self, now: Instant) -> bool {
         self.shown_at.is_some_and(|t| allow_click_accepted(t, now, false))
@@ -305,8 +305,8 @@ mod tests {
     #[test]
     fn notify_goes_to_log() {
         let (h, rx, _) = handler_setup(Duration::from_secs(1));
-        assert_eq!(h(Request::Notify { text: "차단: x".into() }), None);
-        assert!(matches!(rx.try_recv().unwrap(), GuiMsg::Notify(t) if t == "차단: x"));
+        assert_eq!(h(Request::Notify { text: "Blocked: x".into() }), None);
+        assert!(matches!(rx.try_recv().unwrap(), GuiMsg::Notify(t) if t == "Blocked: x"));
     }
     fn pending() -> (PendingApproval, Receiver<Decision>) {
         let (reply, rx) = mpsc::channel();
@@ -359,7 +359,7 @@ mod tests {
         a_expired.store(true, Ordering::SeqCst);
         q.focus_deny = false;
         q.prune_expired(t + MS(1000));
-        assert!(q.focus_deny, "new front focuses [차단]");
+        assert!(q.focus_deny, "new front focuses [Block]");
         let b_seq = q.front_seq().unwrap();
         assert!(q.answer(b_seq, Decision::Allow, t + MS(1100), false).is_none());
         assert!(b_rx.try_recv().is_err());

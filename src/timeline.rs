@@ -19,11 +19,11 @@ pub enum Entry {
     Tool { name: String, detail: String },
     /// A tool call that came back as an error (e.g. our hook denied it).
     ToolError(String),
-    /// Final answer, with "12.3초 · 3턴 · $0.04" style stats.
+    /// Final answer, with "12.3s · 3 turns · $0.04" style stats.
     Result { text: String, meta: String, is_error: bool },
     /// Something the user should notice, e.g. a blocked tool call.
     Notice(String),
-    /// Low-key status ("중지됨", "설정을 불러왔습니다").
+    /// Low-key status ("Stopped", "Settings imported").
     Info(String),
     Error(String),
     /// claude's stderr or non-JSON output.
@@ -62,15 +62,15 @@ pub fn exit_message(code: Option<i32>, saw_result: bool) -> Option<String> {
     match code {
         _ if saw_result => None,
         Some(0) => None,
-        Some(c) => Some(format!("claude 종료 코드 {c}")),
-        None => Some("claude가 비정상 종료됨".to_string()),
+        Some(c) => Some(format!("claude exited with code {c}")),
+        None => Some("claude ended abnormally".to_string()),
     }
 }
 
 /// How a GUI notification is shown: block notices stand out, anything else
 /// (e.g. recording status) is a quiet line.
 pub fn notify_entry(text: String) -> Entry {
-    if text.starts_with("차단") { Entry::Notice(text) } else { Entry::Info(text) }
+    if text.starts_with("Blocked") { Entry::Notice(text) } else { Entry::Info(text) }
 }
 
 /// Render markdown (headings, lists, emphasis, code, tables, links) in `color`.
@@ -95,8 +95,8 @@ pub fn show(ui: &mut Ui, entries: &[Entry], running: bool, cache: &mut CommonMar
     }
     if running && !tail_is_tool {
         ui.horizontal(|ui| {
-            ui.add(egui::Spinner::new().size(12.0).color(ui::pal().accent));
-            ui.label(RichText::new("생각하는 중…").font(ui::font(12.0)).color(ui::pal().faint));
+            ui::spinner(ui, 10.0, ui::pal().accent);
+            ui.label(RichText::new("Thinking…").font(ui::font(12.0)).color(ui::pal().faint));
         });
     }
 }
@@ -125,7 +125,7 @@ fn entry(ui: &mut Ui, e: &Entry, spinning: bool, cache: &mut CommonMarkCache, in
     match e {
         Entry::Thinking(t) => {
             let first = t.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
-            let head = format!("생각 · {}", crate::claude::truncate_chars(first.trim(), 48));
+            let head = format!("Thinking · {}", crate::claude::truncate_chars(first.trim(), 48));
             egui::CollapsingHeader::new(RichText::new(head).font(ui::font(11.5)).color(ui::pal().faint))
                 .id_salt(("thinking", index))
                 .default_open(false)
@@ -145,7 +145,7 @@ fn entry(ui: &mut Ui, e: &Entry, spinning: bool, cache: &mut CommonMarkCache, in
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if spinning {
-                    ui.add_sized(vec2(14.0, 18.0), egui::Spinner::new().size(10.0).color(ui::pal().accent));
+                    ui::spinner(ui, 9.0, ui::pal().accent);
                 } else {
                     ui.add_space(14.0);
                 }
@@ -170,8 +170,8 @@ fn entry(ui: &mut Ui, e: &Entry, spinning: bool, cache: &mut CommonMarkCache, in
                     markdown(ui, cache, text, ui::pal().text.gamma_multiply(0.88));
                 }
                 let line = match (*is_error, meta.is_empty()) {
-                    (true, true) => "오류로 끝남".to_string(),
-                    (true, false) => format!("오류로 끝남 · {meta}"),
+                    (true, true) => "Ended with an error".to_string(),
+                    (true, false) => format!("Ended with an error · {meta}"),
                     (false, _) => meta.clone(),
                 };
                 if !line.is_empty() {
@@ -203,7 +203,7 @@ fn entry(ui: &mut Ui, e: &Entry, spinning: bool, cache: &mut CommonMarkCache, in
             let w = h * size.x / size.y;
             let r = ui.add(egui::Image::new((tex.id(), vec2(w, h))).corner_radius(CornerRadius::same(4)));
             ui.painter().rect_stroke(r.rect, CornerRadius::same(4), Stroke::new(1.0, ui::pal().border), egui::StrokeKind::Outside);
-            r.on_hover_text("Claude가 본 화면");
+            r.on_hover_text("What Claude saw");
         }
         Entry::Screenshot(None) => {}
     }
@@ -219,14 +219,14 @@ mod tests {
         assert_eq!(exit_message(Some(0), false), None);
         assert_eq!(exit_message(Some(1), true), None);
         assert_eq!(exit_message(None, true), None);
-        assert_eq!(exit_message(Some(1), false).as_deref(), Some("claude 종료 코드 1"));
-        assert_eq!(exit_message(None, false).as_deref(), Some("claude가 비정상 종료됨"));
+        assert_eq!(exit_message(Some(1), false).as_deref(), Some("claude exited with code 1"));
+        assert_eq!(exit_message(None, false).as_deref(), Some("claude ended abnormally"));
     }
 
     #[test]
     fn notifications_are_not_errors() {
-        assert!(matches!(notify_entry("차단: Bash (rule)".into()), Entry::Notice(_)));
-        assert!(matches!(notify_entry("녹음 중 (8초)".into()), Entry::Info(_)));
+        assert!(matches!(notify_entry("Blocked: Bash (rule)".into()), Entry::Notice(_)));
+        assert!(matches!(notify_entry("Recording (8s)".into()), Entry::Info(_)));
     }
 
     #[test]
@@ -234,7 +234,7 @@ mod tests {
         let meta = ResultMeta { secs: Some(2.0), turns: None, cost_usd: None };
         assert_eq!(
             Entry::from(Item::Result { text: "ok".into(), meta, is_error: false }),
-            Entry::Result { text: "ok".into(), meta: "2.0초".into(), is_error: false }
+            Entry::Result { text: "ok".into(), meta: "2.0s".into(), is_error: false }
         );
         assert_eq!(Entry::from(Item::Raw("x".into())), Entry::Stderr("x".into()));
     }

@@ -7,21 +7,68 @@ mod linux;
 mod windows;
 
 #[cfg(unix)]
-pub use linux::{
-    ProcGroup, attach_parent_console, group_attach, group_kill, group_prepare, group_release, input_guard_install,
-    last_input_was_synthetic, no_console, open_path, set_dpi_aware, capture_primary, list_windows, focus_window, screen_size, foreground_other_window, set_foreground, speech_command,
-};
-#[cfg(unix)]
-use linux::{is_executable, path_exts};
+pub use linux::*;
 #[cfg(windows)]
-pub use windows::{
-    ProcGroup, attach_parent_console, group_attach, group_kill, group_prepare, group_release, input_guard_install,
-    last_input_was_synthetic, no_console, open_path, set_dpi_aware, capture_primary, list_windows, focus_window, screen_size, foreground_other_window, set_foreground, speech_command,
-};
-#[cfg(windows)]
-use windows::{is_executable, path_exts};
+pub use windows::*;
 #[cfg(all(test, windows))]
 pub(crate) use windows::{group_pids, open_for_wait, process_image, wait_exited};
+
+/// A display in virtual-screen pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Monitor {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub primary: bool,
+}
+
+/// Primary display first, then left to right, top to bottom.
+pub(crate) fn sort_monitors(list: &mut [Monitor]) {
+    list.sort_by_key(|m| (!m.primary, m.x, m.y));
+}
+
+/// Parse `xrandr --listmonitors` lines like ` 0: +*DP-1 1920/527x1080/296+0+0  DP-1`.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn parse_xrandr_monitors(text: &str) -> Vec<Monitor> {
+    text.lines()
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            parts.next()?.strip_suffix(':')?;
+            let name = parts.next()?;
+            let geo = parts.next()?; // 1920/527x1080/296+0+0
+            let (size, pos) = geo.split_once('+')?;
+            let (w, h) = size.split_once('x')?;
+            let w: u32 = w.split('/').next()?.parse().ok()?;
+            let h: u32 = h.split('/').next()?.parse().ok()?;
+            let (x, y) = pos.split_once('+')?;
+            Some(Monitor { x: x.parse().ok()?, y: y.parse().ok()?, w, h, primary: name.contains('*') })
+        })
+        .collect()
+}
+
+/// Cut a `w`×`h` region at (`x`,`y`) out of a `fw`×`fh` RGBA image; parts
+/// outside the image are black.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn crop_rgba(full: &[u8], fw: u32, fh: u32, x: i32, y: i32, w: u32, h: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for row in 0..h as i32 {
+        let sy = y + row;
+        if sy < 0 || sy >= fh as i32 {
+            continue;
+        }
+        for col in 0..w as i32 {
+            let sx = x + col;
+            if sx < 0 || sx >= fw as i32 {
+                continue;
+            }
+            let si = ((sy as u32 * fw + sx as u32) * 4) as usize;
+            let di = ((row as u32 * w + col as u32) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&full[si..si + 4]);
+        }
+    }
+    out
+}
 
 /// Locate a program like a shell would. A name containing a path separator is
 /// used as-is (on Windows, a missing extension-less path also tries PATHEXT);
@@ -276,5 +323,34 @@ mod tests {
         // Tests never install the guard (a global LL hook on a thread without a
         // message pump would stall all desktop input), so nothing is recorded.
         assert!(!last_input_was_synthetic());
+    }
+
+    #[test]
+    fn xrandr_monitors_parse() {
+        let t = "Monitors: 2\n 0: +*DP-1 1920/527x1080/296+0+0  DP-1\n 1: +HDMI-1 2560/597x1440/336+1920+-200  HDMI-1\n";
+        let m = parse_xrandr_monitors(t);
+        assert_eq!(m, vec![
+            Monitor { x: 0, y: 0, w: 1920, h: 1080, primary: true },
+            Monitor { x: 1920, y: -200, w: 2560, h: 1440, primary: false },
+        ]);
+    }
+
+    #[test]
+    fn monitors_sort_primary_first() {
+        let mut m = vec![
+            Monitor { x: -1920, y: 0, w: 1920, h: 1080, primary: false },
+            Monitor { x: 1920, y: 0, w: 1920, h: 1080, primary: false },
+            Monitor { x: 0, y: 0, w: 1920, h: 1080, primary: true },
+        ];
+        sort_monitors(&mut m);
+        assert_eq!(m.iter().map(|m| m.x).collect::<Vec<_>>(), [0, -1920, 1920]);
+    }
+
+    #[test]
+    fn crop_takes_region_and_pads_outside() {
+        // 2x2 image: pixel value = index
+        let full: Vec<u8> = (0..4u8).flat_map(|i| [i, i, i, 255]).collect();
+        assert_eq!(crop_rgba(&full, 2, 2, 1, 1, 1, 1), vec![3, 3, 3, 255]);
+        assert_eq!(crop_rgba(&full, 2, 2, 1, 0, 2, 1), vec![1, 1, 1, 255, 0, 0, 0, 0]);
     }
 }

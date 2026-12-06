@@ -47,7 +47,7 @@ pub fn split_args(template: &str) -> Vec<String> {
 pub fn render_cmd(template: &str, model: &str, wav: &Path) -> anyhow::Result<Vec<String>> {
     let args = split_args(template);
     if args.is_empty() {
-        bail!("config.toml의 [stt] whisper_cmd를 설정하세요");
+        bail!("set a speech-to-text command first (settings: Voice command, or [stt] whisper_cmd in config.toml)");
     }
     let wav = wav.to_string_lossy();
     Ok(args.into_iter().map(|a| a.replace("{model}", model).replace("{wav}", &wav)).collect())
@@ -91,14 +91,14 @@ where
                     b.extend(data.iter().map(|s| f32::from_sample(*s)));
                 }
             },
-            |e| eprintln!("녹음 스트림 오류: {e}"),
+            |e| eprintln!("recording stream error: {e}"),
             None,
         )
-        .map_err(|e| anyhow!("마이크 입력을 시작할 수 없습니다: {e}"))?;
-    stream.play().map_err(|e| anyhow!("마이크 입력을 시작할 수 없습니다: {e}"))?;
+        .map_err(|e| anyhow!("cannot start recording: {e}"))?;
+    stream.play().map_err(|e| anyhow!("cannot start recording: {e}"))?;
     std::thread::sleep(Duration::from_secs(seconds as u64));
     drop(stream);
-    let samples = std::mem::take(&mut *buf.lock().map_err(|_| anyhow!("녹음 버퍼 오류"))?);
+    let samples = std::mem::take(&mut *buf.lock().map_err(|_| anyhow!("recording buffer error"))?);
     Ok(samples)
 }
 
@@ -120,14 +120,14 @@ pub fn record_wav_from(source: Source, seconds: u32, path: &Path) -> anyhow::Res
     let host = cpal::default_host();
     let (device, supported) = match source {
         Source::Mic => {
-            let d = host.default_input_device().ok_or_else(|| anyhow!("마이크(기본 입력 장치)를 찾을 수 없습니다"))?;
-            let c = d.default_input_config().map_err(|e| anyhow!("마이크 설정을 읽을 수 없습니다: {e}"))?;
+            let d = host.default_input_device().ok_or_else(|| anyhow!("no microphone (default input device) found"))?;
+            let c = d.default_input_config().map_err(|e| anyhow!("cannot read the microphone settings: {e}"))?;
             (d, c)
         }
         Source::System => {
             // An input stream on an output device records what it plays.
-            let d = host.default_output_device().ok_or_else(|| anyhow!("스피커(기본 출력 장치)를 찾을 수 없습니다"))?;
-            let c = d.default_output_config().map_err(|e| anyhow!("스피커 설정을 읽을 수 없습니다: {e}"))?;
+            let d = host.default_output_device().ok_or_else(|| anyhow!("no speakers (default output device) found"))?;
+            let c = d.default_output_config().map_err(|e| anyhow!("cannot read the speaker settings: {e}"))?;
             (d, c)
         }
     };
@@ -138,14 +138,14 @@ pub fn record_wav_from(source: Source, seconds: u32, path: &Path) -> anyhow::Res
         SampleFormat::I16 => capture::<i16>(&device, config, seconds)?,
         SampleFormat::I32 => capture::<i32>(&device, config, seconds)?,
         SampleFormat::U16 => capture::<u16>(&device, config, seconds)?,
-        other => bail!("지원하지 않는 마이크 샘플 형식: {other}"),
+        other => bail!("unsupported audio sample format: {other}"),
     };
     let pcm = to_mono_16k(&samples, channels, rate);
     if pcm.is_empty() {
-        bail!("녹음된 오디오가 없습니다");
+        bail!("no audio was recorded");
     }
     let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-    let mut w = hound::WavWriter::create(path, spec).context("wav 파일을 만들 수 없습니다")?;
+    let mut w = hound::WavWriter::create(path, spec).context("cannot create the wav file")?;
     for s in pcm {
         w.write_sample(s)?;
     }
@@ -185,8 +185,8 @@ pub fn transcribe_from(cfg: &SttConfig, seconds: Option<u32>, source: Source, no
             &platform::socket_name(),
             Request::Notify {
                 text: match source {
-                    Source::Mic => format!("녹음 중 ({secs}초)"),
-                    Source::System => format!("PC 소리 듣는 중 ({secs}초)"),
+                    Source::Mic => format!("Recording ({secs}s)"),
+                    Source::System => format!("Listening to PC sound ({secs}s)"),
                 },
             },
             ipc::NOTIFY_TIMEOUT,
@@ -197,10 +197,10 @@ pub fn transcribe_from(cfg: &SttConfig, seconds: Option<u32>, source: Source, no
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     platform::no_console(&mut cmd);
-    let out = cmd.output().with_context(|| format!("whisper 명령을 실행할 수 없습니다: {}", argv[0]))?;
+    let out = cmd.output().with_context(|| format!("cannot run the speech-to-text command: {}", argv[0]))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        bail!("whisper 명령이 실패했습니다 ({}): {}", out.status, err.trim());
+        bail!("the speech-to-text command failed ({}): {}", out.status, err.trim());
     }
     let text = String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -254,7 +254,7 @@ mod tests {
         match record_wav_from(Source::System, 1, &p) {
             Ok(()) => assert!(hound::WavReader::open(&p).unwrap().duration() > 8000),
             // Silence produces no loopback packets on some drivers.
-            Err(e) => assert!(e.to_string().contains("녹음된 오디오가 없습니다"), "{e:#}"),
+            Err(e) => assert!(e.to_string().contains("no audio was recorded"), "{e:#}"),
         }
     }
 }

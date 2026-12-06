@@ -80,7 +80,7 @@ fn block_returns_feedback() {
     let dir = tempfile::tempdir().unwrap();
     let o = run_hook(&bash("rm -rf /"), dir.path(), &uniq_socket());
     assert_eq!(o.decision, "deny");
-    assert!(o.reason.contains("더 안전한 대안"), "{}", o.reason);
+    assert!(o.reason.contains("find a safer way"), "{}", o.reason);
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn block_notifies_gui() {
     let o = run_hook(&bash("rm -rf /"), dir.path(), &sock);
     assert_eq!(o.decision, "deny");
     match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-        Request::Notify { text } => assert!(text.starts_with("차단: Bash ("), "{text}"),
+        Request::Notify { text } => assert!(text.starts_with("Blocked: Bash ("), "{text}"),
         other => panic!("{other:?}"),
     }
 }
@@ -107,7 +107,7 @@ fn ask_without_gui_denies() {
     let dir = tempfile::tempdir().unwrap();
     let o = run_hook(&bash("git push --force"), dir.path(), &uniq_socket());
     assert_eq!(o.decision, "deny");
-    assert!(o.reason.contains("GUI"), "{}", o.reason);
+    assert!(o.reason.contains("approval window (pipclaw) is not running"), "{}", o.reason);
     assert!(o.reason.ends_with(&deny_message()));
 }
 
@@ -170,8 +170,19 @@ fn ask_timeout_denies() {
     .unwrap();
     let o = run_hook(&bash("git push --force"), dir.path(), &sock);
     assert_eq!(o.decision, "deny");
-    assert!(o.reason.contains("시간이 초과"), "{}", o.reason);
+    assert!(o.reason.contains("did not answer in time"), "{}", o.reason);
     assert!(o.elapsed < Duration::from_secs(3), "{:?}", o.elapsed);
+}
+
+#[test]
+fn approval_window_closing_denies_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = uniq_socket();
+    // The GUI takes the request and goes away without answering.
+    ipc::serve(&sock, |_| None).unwrap();
+    let o = run_hook(&bash("git push --force"), dir.path(), &sock);
+    assert_eq!(o.decision, "deny");
+    assert!(o.reason.contains("approval window closed"), "{}", o.reason);
 }
 
 #[test]
@@ -179,7 +190,7 @@ fn garbage_stdin_denies() {
     let dir = tempfile::tempdir().unwrap();
     let o = run_hook("not json", dir.path(), &uniq_socket());
     assert_eq!(o.decision, "deny");
-    assert!(o.reason.starts_with("보안 훅 오류로 차단했습니다: "), "{}", o.reason);
+    assert!(o.reason.starts_with("Blocked because the security hook failed: "), "{}", o.reason);
 }
 
 #[test]
@@ -188,7 +199,7 @@ fn broken_config_denies() {
     std::fs::write(dir.path().join("config.toml"), "[[[").unwrap();
     let o = run_hook(&bash("ls"), dir.path(), &uniq_socket());
     assert_eq!(o.decision, "deny");
-    assert!(o.reason.starts_with("보안 훅 오류로 차단했습니다: "), "{}", o.reason);
+    assert!(o.reason.starts_with("Blocked because the security hook failed: "), "{}", o.reason);
 }
 
 #[test]

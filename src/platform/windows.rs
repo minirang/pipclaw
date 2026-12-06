@@ -47,7 +47,7 @@ pub fn input_guard_install() -> anyhow::Result<()> {
     };
     if mouse.is_null() || keyboard.is_null() {
         let e = std::io::Error::last_os_error();
-        anyhow::bail!("입력 감시 훅 설치 실패 (mouse: {}, keyboard: {}): {e}", !mouse.is_null(), !keyboard.is_null());
+        anyhow::bail!("could not install the input guard hooks (mouse: {}, keyboard: {}): {e}", !mouse.is_null(), !keyboard.is_null());
     }
     Ok(())
 }
@@ -268,24 +268,56 @@ pub fn set_dpi_aware() {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
-/// Capture the primary monitor as RGBA: (width, height, pixels).
-pub fn capture_primary() -> anyhow::Result<(u32, u32, Vec<u8>)> {
+/// Displays in virtual-screen pixels, primary first (needs `set_dpi_aware`).
+pub fn monitors() -> anyhow::Result<Vec<super::Monitor>> {
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+    const MONITORINFOF_PRIMARY: u32 = 1;
+    unsafe extern "system" fn collect(hmon: HMONITOR, _: HDC, _: *mut RECT, lparam: LPARAM) -> windows_sys::core::BOOL {
+        // SAFETY: lparam is the &mut Vec passed below, alive for the EnumDisplayMonitors call.
+        let out = unsafe { &mut *(lparam as *mut Vec<super::Monitor>) };
+        let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+            let r = info.rcMonitor;
+            out.push(super::Monitor {
+                x: r.left,
+                y: r.top,
+                w: (r.right - r.left).max(0) as u32,
+                h: (r.bottom - r.top).max(0) as u32,
+                primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
+            });
+        }
+        1
+    }
+    let mut out: Vec<super::Monitor> = Vec::new();
+    // SAFETY: the callback only touches `out` through lparam during this call.
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(collect), &mut out as *mut _ as LPARAM) };
+    out.retain(|m| m.w > 0 && m.h > 0);
+    anyhow::ensure!(!out.is_empty(), "no display found (is the screen off or the session disconnected?)");
+    super::sort_monitors(&mut out);
+    Ok(out)
+}
+
+/// Capture one display as RGBA (`m.w * m.h * 4` bytes).
+pub fn capture(m: &super::Monitor) -> anyhow::Result<Vec<u8>> {
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    let (w, h) = (m.w as i32, m.h as i32);
+    anyhow::ensure!(w > 0 && h > 0, "display has no size");
     // SAFETY: every handle is created, used and released within this block;
     // the buffer is sized for the 32-bit top-down DIB requested from GetDIBits.
+    // The screen DC spans the whole virtual screen, so a display is addressed
+    // by its virtual-screen origin (which may be negative).
     unsafe {
-        let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        anyhow::ensure!(w > 0 && h > 0, "화면 크기를 알 수 없습니다");
         let screen = GetDC(std::ptr::null_mut());
-        anyhow::ensure!(!screen.is_null(), "화면 DC를 얻을 수 없습니다");
+        anyhow::ensure!(!screen.is_null(), "cannot access the screen");
         let mem = CreateCompatibleDC(screen);
         let bmp = CreateCompatibleBitmap(screen, w, h);
         let old = SelectObject(mem, bmp as _);
-        let ok = BitBlt(mem, 0, 0, w, h, screen, 0, 0, SRCCOPY | CAPTUREBLT) != 0;
+        let ok = BitBlt(mem, 0, 0, w, h, screen, m.x, m.y, SRCCOPY | CAPTUREBLT) != 0;
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = w;
@@ -299,13 +331,24 @@ pub fn capture_primary() -> anyhow::Result<(u32, u32, Vec<u8>)> {
         DeleteObject(bmp as _);
         DeleteDC(mem);
         ReleaseDC(std::ptr::null_mut(), screen);
-        anyhow::ensure!(lines == h, "화면을 캡처할 수 없습니다");
+        anyhow::ensure!(
+            lines == h,
+            "the screen cannot be captured right now (locked screen, sign-in or UAC prompt, or display off)"
+        );
         for px in buf.chunks_exact_mut(4) {
             px.swap(0, 2); // BGRA → RGBA
             px[3] = 255;
         }
-        Ok((w as u32, h as u32, buf))
+        Ok(buf)
     }
+}
+
+/// Put the mouse pointer at virtual-screen coordinates (any display).
+pub fn move_cursor(x: i32, y: i32) -> anyhow::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
+    // SAFETY: plain Win32 call.
+    anyhow::ensure!(unsafe { SetCursorPos(x, y) } != 0, "cannot move the mouse pointer");
+    Ok(())
 }
 
 fn window_title(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
@@ -349,14 +392,14 @@ pub fn focus_window(needle: &str) -> anyhow::Result<String> {
     let (hwnd, title) = visible_windows()
         .into_iter()
         .find(|(_, t)| t.to_lowercase().contains(&n))
-        .ok_or_else(|| anyhow::anyhow!("제목에 '{needle}'이(가) 들어간 창이 없습니다"))?;
+        .ok_or_else(|| anyhow::anyhow!("no window title contains '{needle}'"))?;
     // SAFETY: hwnd came from EnumWindows just now.
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
         }
         if SetForegroundWindow(hwnd) == 0 {
-            anyhow::bail!("'{title}' 창을 앞으로 가져오지 못했습니다 (작업 표시줄에서 클릭해 보세요)");
+            anyhow::bail!("could not bring '{title}' to the front (try clicking it in the taskbar)");
         }
     }
     Ok(title)
@@ -383,15 +426,6 @@ pub fn set_foreground(handle: isize) -> bool {
     let hwnd = handle as windows_sys::Win32::Foundation::HWND;
     // SAFETY: IsWindow guards against a handle that has gone away meanwhile.
     unsafe { IsWindow(hwnd) != 0 && SetForegroundWindow(hwnd) != 0 }
-}
-
-/// Primary monitor size in physical pixels (after `set_dpi_aware`).
-pub fn screen_size() -> anyhow::Result<(u32, u32)> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    // SAFETY: plain Win32 call.
-    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    anyhow::ensure!(w > 0 && h > 0, "화면 크기를 알 수 없습니다");
-    Ok((w as u32, h as u32))
 }
 
 /// Command that reads UTF-8 text from stdin aloud with the Windows speech

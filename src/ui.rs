@@ -363,20 +363,37 @@ pub fn orb(ui: &mut Ui, color: Color32, busy: bool) -> Response {
         p.circle_stroke(c, 6.0, Stroke::new(1.6, pal().border));
         let start = t * 5.0;
         p.add(Shape::line(arc(c, 6.0, start, start + PI * 1.1), Stroke::new(1.6, color)));
-        ui.ctx().request_repaint();
+        ui.ctx().request_repaint_after(ANIM_FRAME);
     } else {
         p.circle_filled(c, 4.0, color);
     }
     resp
 }
 
-/// "방금", "5분 전", "3시간 전", "2일 전" for `secs` ago.
+/// Frame interval for busy animations: smooth enough, and cheap during long
+/// runs (egui's own Spinner repaints at full frame rate).
+pub const ANIM_FRAME: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// Small rotating arc showing work in progress.
+pub fn spinner(ui: &mut Ui, size: f32, color: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size + 4.0), Sense::hover());
+    let c = rect.center();
+    let r = size / 2.0;
+    let t = ui.input(|i| i.time) as f32 * 5.0;
+    let p = ui.painter();
+    p.circle_stroke(c, r, Stroke::new(1.5, pal().border));
+    p.add(Shape::line(arc(c, r, t, t + PI * 1.1), Stroke::new(1.5, color)));
+    ui.ctx().request_repaint_after(ANIM_FRAME);
+    resp
+}
+
+/// "just now", "5m ago", "3h ago", "2d ago" for `secs` ago.
 pub fn ago(secs: u64) -> String {
     match secs {
-        0..60 => "방금".into(),
-        60..3600 => format!("{}분 전", secs / 60),
-        3600..86400 => format!("{}시간 전", secs / 3600),
-        _ => format!("{}일 전", secs / 86400),
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86400),
     }
 }
 
@@ -400,10 +417,10 @@ mod tests {
 
     #[test]
     fn ago_formats() {
-        assert_eq!(ago(5), "방금");
-        assert_eq!(ago(300), "5분 전");
-        assert_eq!(ago(7200), "2시간 전");
-        assert_eq!(ago(3 * 86400), "3일 전");
+        assert_eq!(ago(5), "just now");
+        assert_eq!(ago(300), "5m ago");
+        assert_eq!(ago(7200), "2h ago");
+        assert_eq!(ago(3 * 86400), "3d ago");
     }
 
     #[test]

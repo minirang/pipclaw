@@ -120,16 +120,16 @@ mod tests {
     use super::*;
 
     const T: &str = r#"{"type":"session-owner","sessionId":"s"}
-{"type":"user","message":{"role":"user","content":"메모장 열어줘"},"sessionId":"s"}
-{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"먼저 화면을 본다"}]}}
-{"type":"assistant","message":{"content":[{"type":"text","text":"열어볼게요."},{"type":"tool_use","name":"mcp__pc__open","input":{"target":"notepad"}}]}}
+{"type":"user","message":{"role":"user","content":"open notepad"},"sessionId":"s"}
+{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Look at the screen first"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Opening it."},{"type":"tool_use","name":"mcp__pc__open","input":{"target":"notepad"}}]}}
 {"type":"user","message":{"content":[{"type":"tool_result","content":"opened"}]}}
-{"type":"assistant","message":{"content":[{"type":"text","text":"메모장을 **열었습니다**."}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Notepad is **open**."}]}}
 {"type":"user","isMeta":true,"message":{"content":"<system-reminder>x</system-reminder>"}}
 {"type":"user","message":{"content":"<command-name>/clear</command-name>"}}
 {"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"subagent"}]}}
-{"type":"user","message":{"content":[{"type":"text","text":"고마워"}]}}
-{"type":"assistant","message":{"content":[{"type":"text","text":"천만에요"}]}}"#;
+{"type":"user","message":{"content":[{"type":"text","text":"thanks"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"You're welcome"}]}}"#;
 
     #[test]
     fn transcript_becomes_conversation() {
@@ -137,13 +137,13 @@ mod tests {
         assert_eq!(
             e,
             vec![
-                Entry::User("메모장 열어줘".into()),
-                Entry::Thinking("먼저 화면을 본다".into()),
-                Entry::Text("열어볼게요.".into()),
-                Entry::Tool { name: "열기".into(), detail: "notepad".into() },
-                Entry::Result { text: "메모장을 **열었습니다**.".into(), meta: String::new(), is_error: false },
-                Entry::User("고마워".into()),
-                Entry::Result { text: "천만에요".into(), meta: String::new(), is_error: false },
+                Entry::User("open notepad".into()),
+                Entry::Thinking("Look at the screen first".into()),
+                Entry::Text("Opening it.".into()),
+                Entry::Tool { name: "Open".into(), detail: "notepad".into() },
+                Entry::Result { text: "Notepad is **open**.".into(), meta: String::new(), is_error: false },
+                Entry::User("thanks".into()),
+                Entry::Result { text: "You're welcome".into(), meta: String::new(), is_error: false },
             ]
         );
     }

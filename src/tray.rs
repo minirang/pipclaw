@@ -39,9 +39,9 @@ fn icon_rgba() -> Vec<u8> {
 
 pub fn install(actions: Actions, tooltip: &str) -> anyhow::Result<Tray> {
     let menu = Menu::new();
-    let show = MenuItem::with_id("show", "보이기 / 숨기기", true, None);
-    let stop = MenuItem::with_id("stop", "작업 긴급 정지", true, None);
-    let quit = MenuItem::with_id("quit", "종료", true, None);
+    let show = MenuItem::with_id("show", "Show / hide", true, None);
+    let stop = MenuItem::with_id("stop", "Emergency stop", true, None);
+    let quit = MenuItem::with_id("quit", "Quit", true, None);
     menu.append(&show)?;
     menu.append(&stop)?;
     menu.append(&PredefinedMenuItem::separator())?;

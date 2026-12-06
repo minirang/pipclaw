@@ -48,10 +48,10 @@ pub fn speakable(text: &str) -> String {
 /// Start reading `text` aloud; the returned child can be killed to stop.
 pub fn speak(text: &str) -> anyhow::Result<Child> {
     let text = speakable(text);
-    anyhow::ensure!(!text.is_empty(), "읽을 내용이 없습니다");
+    anyhow::ensure!(!text.is_empty(), "nothing to read aloud");
     let mut cmd = crate::platform::speech_command();
     cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("음성 출력을 시작할 수 없습니다: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("cannot start speech output: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(text.as_bytes())?;
     }
@@ -64,12 +64,12 @@ pub fn speak_and_wait(text: &str, limit: Duration) -> anyhow::Result<()> {
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            anyhow::ensure!(status.success(), "음성 출력이 실패했습니다 ({status})");
+            anyhow::ensure!(status.success(), "speech output failed ({status})");
             return Ok(());
         }
         if start.elapsed() > limit {
             let _ = child.kill();
-            anyhow::bail!("음성 출력이 너무 길어 중간에 멈췄습니다");
+            anyhow::bail!("speech took too long and was stopped");
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -81,8 +81,8 @@ mod tests {
 
     #[test]
     fn strips_markdown_code_and_links() {
-        let t = "## 결과\n**PDF 4개**를 옮겼습니다.\n```\nls -la\n```\n- 자세히: https://example.com 참고";
-        assert_eq!(speakable(t), "결과 PDF 4개를 옮겼습니다. 자세히: 참고");
+        let t = "## Result\nMoved **4 PDFs**.\n```\nls -la\n```\n- Details: https://example.com here";
+        assert_eq!(speakable(t), "Result Moved 4 PDFs. Details: here");
     }
 
     #[test]
