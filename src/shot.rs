@@ -136,6 +136,20 @@ pub fn prepare(app: &mut App) {
             app.log = crate::history::from_transcript(&t);
             app.mode = Mode::Done;
         }
+        "narrow" => {
+            app.state.remember("narrow-demo", "(예시) 크롬 게스트모드를 전체화면으로 자유롭게 탐색하며 문서를 읽기", "C:/Users/me/claude-work-folder", now - 30);
+            app.config.model = "sonnet".into();
+            app.config.workdir = "C:/Users/me/claude-work-folder".into();
+            app.log = vec![
+                Entry::User("(예시) 크롬 게스트모드로 문서를 읽고 정리해줘".into()),
+                Entry::Result {
+                    text: "- Chrome 게스트 모드는 `--guest --start-fullscreen` 옵션으로 열었고, 마지막에 F11을 한 번 더 눌러 지금은 전체화면이 아닙니다.\n- 원본 주소: https://web.archive.org/web/2020/https://example.com/a/very/long/path/without/any/spaces\n- 본문은 스크롤하며 읽지 않고 원문 파일을 내려받아 읽었습니다.".into(),
+                    meta: "111.6s · 38 turns · $0.540".into(),
+                    is_error: false,
+                },
+            ];
+            app.mode = Mode::Done;
+        }
         "stopping" => {
             app.state.remember("3f9a2c71-demo", "(sample) Sort PDFs", "C:/Users/me", now - 30);
             app.log = run_log;

@@ -1284,28 +1284,38 @@ impl App {
     fn status_row(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
+            // Everything here shrinks to the window: a row wider than the
+            // window would widen the whole layout and push the log off screen.
+            let time_w = 46.0;
+            let room = (ui.available_width() - time_w).max(80.0);
             let (label, color) = match self.state.current() {
-                Some(s) => (claude::truncate_chars(&s.title, 22), ui::pal().accent),
+                Some(s) => (s.title.trim().to_string(), ui::pal().accent),
                 None if self.state.session_id.is_some() => ("Ongoing conversation".to_string(), ui::pal().accent),
                 None => ("New conversation".to_string(), ui::pal().faint),
             };
-            let resp = ui::chip(ui, ChipLead::Dot, &label, color, "Conversations");
+            let session_w = (room * 0.5).clamp(70.0, 220.0);
+            let resp = ui::chip_fit(ui, ChipLead::Dot, &label, color, &format!("Conversations\n{label}"), session_w);
             self.session_menu(&resp);
             let model = if self.config.model.trim().is_empty() { "Default model".to_string() } else { self.config.model.clone() };
-            let resp = ui::chip(ui, ChipLead::Icon(Icon::Chevron), &model, ui::pal().dim, "Choose the model");
+            let left = ui.available_width() - time_w;
+            let resp = ui::chip_fit(ui, ChipLead::Icon(Icon::Chevron), &model, ui::pal().dim, "Choose the model", left.clamp(50.0, 130.0));
             self.model_menu(&resp);
-            let wd = self.config.workdir_path();
-            let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
-            let wd_label = ui::short_dir(&wd, home.as_deref());
-            if ui::chip(ui, ChipLead::Icon(Icon::Folder), &wd_label, ui::pal().dim, &format!("Working folder: {}\nClick to change", wd.display()))
-                .clicked()
-            {
-                self.menu_action = Some(MenuAction::PickWorkdir);
+            // The folder only when there is room for it to say something.
+            let left = ui.available_width() - time_w - 10.0;
+            if left >= 60.0 {
+                let wd = self.config.workdir_path();
+                let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+                let wd_label = ui::short_dir(&wd, home.as_deref());
+                let tip = format!("Working folder: {}\nClick to change", wd.display());
+                if ui::chip_fit(ui, ChipLead::Icon(Icon::Folder), &wd_label, ui::pal().dim, &tip, left.min(160.0)).clicked() {
+                    self.menu_action = Some(MenuAction::PickWorkdir);
+                }
             }
             // Only worth a word when nothing is guarded.
-            if self.config.security.block.is_empty() && self.config.security.ask.is_empty() {
+            let left = ui.available_width() - time_w - 10.0;
+            if self.config.security.block.is_empty() && self.config.security.ask.is_empty() && left >= 60.0 {
                 let tip = "There are no security rules, so every action is allowed. Check the settings";
-                if ui::chip(ui, ChipLead::Icon(Icon::Shield), "No security rules", ui::pal().amber, tip).clicked() {
+                if ui::chip_fit(ui, ChipLead::Icon(Icon::Shield), "No security rules", ui::pal().amber, tip, left).clicked() {
                     self.show_settings = true;
                 }
             }

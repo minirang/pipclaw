@@ -302,8 +302,21 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, tooltip: &str, tint: Option<Color32>
 /// Plain clickable text with a small lead (dot or icon), used in the status
 /// line: no box, brightens on hover.
 pub fn chip(ui: &mut Ui, lead: ChipLead, text: &str, color: Color32, tooltip: &str) -> Response {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font(12.0), color);
+    chip_fit(ui, lead, text, color, tooltip, f32::INFINITY)
+}
+
+/// One line of `text`, cut with "…" to fit `max_w`.
+fn fitted(ui: &Ui, text: &str, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font(12.0), color);
+    job.wrap = egui::text::TextWrapping { max_width: max_w.max(1.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    ui.painter().layout_job(job)
+}
+
+/// A chip at most `max_w` wide; a longer label is shortened with "…".
+pub fn chip_fit(ui: &mut Ui, lead: ChipLead, text: &str, color: Color32, tooltip: &str, max_w: f32) -> Response {
     let lead_w = 12.0;
+    let text_w = max_w - lead_w - 5.0;
+    let galley = fitted(ui, text, color, text_w);
     let size = vec2(lead_w + 5.0 + galley.size().x, 20.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_text(tooltip);
@@ -316,7 +329,7 @@ pub fn chip(ui: &mut Ui, lead: ChipLead, text: &str, color: Color32, tooltip: &s
         }
         ChipLead::Icon(i) => paint_icon(p, lead_rect, i, c),
     }
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font(12.0), c);
+    let galley = fitted(ui, text, c, text_w);
     p.galley(pos2(lead_rect.max.x + 5.0, rect.center().y - galley.size().y / 2.0), galley, c);
     resp
 }
