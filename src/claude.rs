@@ -319,7 +319,9 @@ pub fn parse_line(line: &str) -> LineInfo {
                 match item.get("type").and_then(Value::as_str) {
                     Some("text") => {
                         if let Some(t) = item.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
-                            info.items.push(Item::Text(truncate_chars(t.trim(), 600)));
+                            // Never cut: this is what Claude said, and a reopened conversation
+                            // shows its answers from these lines.
+                            info.items.push(Item::Text(t.trim().to_string()));
                         }
                     }
                     Some("thinking") => {

@@ -149,6 +149,24 @@ mod tests {
     }
 
     #[test]
+    fn long_answers_come_back_whole() {
+        let answer: String = (1..=80).map(|i| format!("- 항목 {i}: 끝까지 보여야 하는 긴 답변의 한 줄입니다.\n")).collect::<String>() + "마지막 문장.";
+        let t = format!(
+            "{}\n{}",
+            r#"{"type":"user","message":{"content":"긴 답 줘"}}"#,
+            serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":answer}]}})
+        );
+        let e = from_transcript(&t);
+        match e.last() {
+            Some(Entry::Result { text, .. }) => {
+                assert_eq!(text, answer.trim());
+                assert!(text.ends_with("마지막 문장."));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn finds_transcript_in_any_project_folder() {
         let dir = tempfile::tempdir().unwrap();
         let proj = dir.path().join("C--Users-me-작업");
