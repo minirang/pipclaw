@@ -1253,9 +1253,6 @@ impl App {
                     edit.request_focus();
                 }
             }
-            if edit.changed() && self.mode == Mode::Done && !self.show_settings {
-                self.mode = Mode::Idle;
-            }
             let submit_key = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let mut submit = false;
             if running {

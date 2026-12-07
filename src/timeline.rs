@@ -174,7 +174,10 @@ pub fn show(ui: &mut Ui, visible: egui::Rect, entries: &[Entry], look: Look) -> 
             speaking: speaking == Some(i),
             copied: view.copied.is_some_and(|(c, t)| c == i && t.elapsed().as_secs_f32() < 1.5),
         };
-        if let Some(a) = entry(ui, e, spinning, cache, i, tools) {
+        // Ids tied to the entry, not to how many entries were drawn before
+        // it: skipped (off-screen) entries must not shift them, or a text
+        // selection loses track of where it started.
+        if let Some(a) = ui.push_id(("entry", i), |ui| entry(ui, e, spinning, cache, i, tools)).inner {
             action = Some(a);
         }
         let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
@@ -238,12 +241,31 @@ fn entry(ui: &mut Ui, e: &Entry, spinning: bool, cache: &mut CommonMarkCache, in
     let mut action = None;
     match e {
         Entry::Thinking(t) => {
+            // A fold line cut to the window ("…"): a header that kept its
+            // natural width would widen the whole log past the window edge.
             let first = t.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
-            let head = format!("Thinking · {}", crate::claude::truncate_chars(first.trim(), 48));
-            egui::CollapsingHeader::new(RichText::new(head).font(ui::font(11.5)).color(ui::pal().faint))
-                .id_salt(("thinking", index))
-                .default_open(false)
-                .show(ui, |ui| markdown(ui, cache, t, ui::pal().faint));
+            let id = ui.make_persistent_id(("thinking", index));
+            let open = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+            let row = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let arrow = if open { "▾" } else { "▸" };
+                ui.label(RichText::new(arrow).font(ui::font(11.0)).color(ui::pal().faint));
+                ui.add(
+                    egui::Label::new(RichText::new(format!("Thinking · {}", first.trim())).font(ui::font(11.5)).color(ui::pal().faint))
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                )
+            });
+            let head = row.inner.union(row.response);
+            if head.clicked() {
+                ui.data_mut(|d| d.insert_temp(id, !open));
+            }
+            if head.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if open {
+                ui.indent(("thinking-body", index), |ui| markdown(ui, cache, t, ui::pal().faint));
+            }
         }
         Entry::User(t) => {
             ui.add_space(4.0);

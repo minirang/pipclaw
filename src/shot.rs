@@ -154,6 +154,19 @@ pub fn prepare(app: &mut App) {
             ];
             app.mode = Mode::Done;
         }
+        "overflow" => {
+            app.state.remember("overflow-demo", "(예시) 이거 englishcentral이거든? 여기서 뭐 남았어", "C:/Users/me", now - 30);
+            app.log = vec![
+                Entry::User("(예시) 지금 남아 있는 파일 알려줘".into()),
+                Entry::Thinking("사용자가 남아 있는 파일을 묻고 있으니 세션 폴더와 스크린샷 폴더를 차례로 살펴보고 크기까지 정리해서 알려주면 되겠다".into()),
+                Entry::Result {
+                    text: "- 스크린샷 이미지:\n  - 제가 화면을 볼 때 쓴 이미지라서 Claude Code가 세션과 같이 남겨 두고, 직접 지우기 전까지는 남아 있어요.\n- 세션 파일(jsonl):\n  `C:\\Users\\leadb\\.claude\\projects\\C--Users-leadb-Desktop-claude-folder\\63f46aae-6d55-4f9a-927e-3cb41c365272.jsonl`\n  - 대화 내용과 도구 호출 기록이 들어 있고, 약 9.4MB예요.".into(),
+                    meta: "11.1s · 2 turns · $0.024".into(),
+                    is_error: false,
+                },
+            ];
+            app.mode = Mode::Done;
+        }
         "stopping" => {
             app.state.remember("3f9a2c71-demo", "(sample) Sort PDFs", "C:/Users/me", now - 30);
             app.log = run_log;
