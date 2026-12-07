@@ -133,8 +133,12 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "type",
-        description: "Type text into the focused control (any language). Set `look: true` to get the screen afterwards.",
-        schema: || json!({"text": {"type": "string"}, "look": look_schema(false)}),
+        description: "Type text into the focused control. Any language, symbols and newlines arrive intact: text that is not plain ASCII, or is long, goes in through the clipboard (which is restored afterwards). `method: keys` types keystrokes only, for fields that refuse paste; `paste` always pastes. Set `look: true` to get the screen afterwards.",
+        schema: || json!({
+            "text": {"type": "string"},
+            "method": {"type": "string", "enum": ["auto", "keys", "paste"], "default": "auto"},
+            "look": look_schema(false),
+        }),
         acts: true,
         run: type_text,
     },
@@ -413,7 +417,14 @@ fn step_input(state: &State, action: &str, args: &Value) -> anyhow::Result<Input
             at: optional_point(state, args)?,
             amount: args.get("amount").and_then(Value::as_i64).unwrap_or(3) as i32,
         },
-        "type" => Input::Type(string(args, "text")?.to_string()),
+        "type" => {
+            let text = string(args, "text")?.to_string();
+            match args.get("method").and_then(Value::as_str).unwrap_or("auto") {
+                "keys" => Input::TypeKeys(text),
+                "paste" => Input::Paste(text),
+                _ => Input::Type(text),
+            }
+        }
         "key" => Input::Key(string(args, "combo")?.to_string()),
         other => anyhow::bail!("unknown action '{other}'"),
     })

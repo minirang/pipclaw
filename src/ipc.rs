@@ -22,6 +22,9 @@ pub enum Request {
         tool_name: String,
         summary: String,
         matched_rule: String,
+        /// What the action is for, in a few words (the tool's `description`).
+        #[serde(default)]
+        purpose: String,
     },
     Notify {
         text: String,
@@ -215,6 +218,7 @@ mod tests {
             tool_name: "Bash".into(),
             summary: "ls".into(),
             matched_rule: "r".into(),
+            purpose: String::new(),
         }
     }
 

@@ -110,6 +110,7 @@ pub fn prepare(app: &mut App) {
                 r"\bgit\s+push\b.*\s(--force\S*|-f)(\s|$)",
             );
             p.received_at = ago(19);
+            p.purpose = "(예시) 정리한 커밋을 원격 main에 강제로 올리기".into();
             app.approvals.push(p, ago(2));
         }
         "settings" | "settings-more" => app.show_settings = true,

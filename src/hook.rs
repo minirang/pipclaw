@@ -47,11 +47,23 @@ fn guarded(decide: impl FnOnce() -> (Decision, String)) -> String {
     output_json(d, &r)
 }
 
-/// Text shown in the approval panel: the match text without the tool name.
+/// Text shown in the approval panel: the match text without the tool name
+/// (and without the description, which is shown on its own).
 fn summary(tool_name: &str, tool_input: &Value) -> String {
-    let text = match_text(tool_name, tool_input);
+    let mut input = tool_input.clone();
+    if let Some(m) = input.as_object_mut() {
+        m.remove("description");
+    }
+    let text = match_text(tool_name, &input);
     let rest = text.strip_prefix(tool_name).unwrap_or(&text).trim_start();
     truncate_chars(rest, 300)
+}
+
+/// The tool's own short description of the action (Bash and PowerShell
+/// carry one), for the approval panel.
+fn purpose(tool_input: &Value) -> String {
+    let d = tool_input.get("description").and_then(Value::as_str).unwrap_or("");
+    truncate_chars(&d.split_whitespace().collect::<Vec<_>>().join(" "), 120)
 }
 
 fn request_id() -> u64 {
@@ -73,6 +85,7 @@ fn ask(socket: &str, tool_name: &str, tool_input: &Value, rule: String, cfg: &Co
         tool_name: tool_name.to_string(),
         summary: summary(tool_name, tool_input),
         matched_rule: rule,
+        purpose: purpose(tool_input),
     };
     match ipc::request(socket, &req, approval_timeout(&cfg.security)) {
         Ok(Response::Decision { id: rid, decision }) if rid == id => match decision {
@@ -209,6 +222,12 @@ mod tests {
     #[test]
     fn summary_strips_tool_name() {
         assert_eq!(summary("Bash", &json!({"command": "rm a.txt"})), "rm a.txt");
+        // The description is shown apart, not mixed into the command.
+        let input = json!({"command": "rm a.txt", "description": "임시 파일   삭제
+"});
+        assert_eq!(summary("Bash", &input), "rm a.txt");
+        assert_eq!(purpose(&input), "임시 파일 삭제");
+        assert_eq!(purpose(&json!({"file_path": "a"})), "");
         assert_eq!(summary("Bash", &json!({"command": "가".repeat(400)})).chars().count(), 301);
     }
 }

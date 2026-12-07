@@ -205,7 +205,12 @@ pub enum PcButton {
 /// One input to synthesize; coordinates are screen pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
+    /// Text, the reliable way for its content (see `should_paste`).
     Type(String),
+    /// Text as keystrokes only (fields that refuse paste).
+    TypeKeys(String),
+    /// Text through the clipboard only.
+    Paste(String),
     Key(String),
     Click { at: Option<(i32, i32)>, button: PcButton, double: bool },
     Move(i32, i32),
@@ -221,7 +226,13 @@ pub fn perform(input: Input) -> anyhow::Result<()> {
     };
     let mut enigo = Enigo::new(&Settings::default()).context("cannot initialize keyboard/mouse input")?;
     match input {
-        Input::Type(t) => enigo.text(&t)?,
+        Input::Type(t) if should_paste(&t) => {
+            if paste_text(&mut enigo, &t).is_err() {
+                type_keys(&mut enigo, &t)?;
+            }
+        }
+        Input::Type(t) | Input::TypeKeys(t) => type_keys(&mut enigo, &t)?,
+        Input::Paste(t) => paste_text(&mut enigo, &t)?,
         Input::Key(_) => {
             let (mods, key) = combo.expect("parsed above");
             press_combo(&mut enigo, &mods, key)?;
@@ -251,6 +262,64 @@ pub fn perform(input: Input) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether text should go through the clipboard. Synthetic keystrokes for
+/// anything beyond plain ASCII (Hangul, kana, accents, emoji, …) can be
+/// mangled by input methods and some apps when they arrive fast, and long
+/// text takes long to type; a paste arrives intact and at once.
+pub fn should_paste(text: &str) -> bool {
+    !text.is_ascii() || text.chars().count() > 40 || text.contains('\n')
+}
+
+/// Type as keystrokes; non-ASCII one character at a time with a short gap,
+/// so input methods keep up. Line breaks are real Enter presses (a typed
+/// newline character can arrive as two).
+fn type_keys(enigo: &mut Enigo, text: &str) -> anyhow::Result<()> {
+    let text = text.replace("\r\n", "\n");
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            enigo.key(Key::Return, Direction::Click)?;
+        }
+        if line.is_ascii() {
+            enigo.text(line)?;
+            continue;
+        }
+        let mut buf = [0u8; 4];
+        for c in line.chars() {
+            enigo.text(c.encode_utf8(&mut buf))?;
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+    Ok(())
+}
+
+/// What was on the clipboard before a paste, to put back afterwards.
+enum Saved {
+    Text(String),
+    Image(arboard::ImageData<'static>),
+    Nothing,
+}
+
+/// Paste `text` with Ctrl+V and put the user's clipboard back (text or
+/// image; other kinds of content are not kept).
+fn paste_text(enigo: &mut Enigo, text: &str) -> anyhow::Result<()> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| anyhow!("the clipboard is unavailable: {e}"))?;
+    let saved = match cb.get_text() {
+        Ok(t) => Saved::Text(t),
+        Err(_) => cb.get_image().map(|i| Saved::Image(i.to_owned_img())).unwrap_or(Saved::Nothing),
+    };
+    cb.set_text(text).map_err(|e| anyhow!("cannot put the text on the clipboard: {e}"))?;
+    std::thread::sleep(Duration::from_millis(40));
+    let pasted = press_combo(enigo, &[Modifier::Ctrl], KeyName::Char('v'));
+    // The app reads the clipboard after it gets the key; give it time first.
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = match saved {
+        Saved::Text(t) => cb.set_text(t),
+        Saved::Image(i) => cb.set_image(i),
+        Saved::Nothing => cb.clear(),
+    };
+    pasted
 }
 
 /// Move to virtual-screen coordinates. The platform call reaches every
@@ -345,6 +414,15 @@ fn press_combo(enigo: &mut Enigo, mods: &[Modifier], key: KeyName) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_short_ascii_is_typed_as_keys() {
+        assert!(!should_paste("hello world"));
+        assert!(!should_paste("C:/Users/me/a.txt"));
+        for t in ["안녕하세요", "こんにちは", "café", "emoji 😀", "line1\nline2", &"a".repeat(41)] {
+            assert!(should_paste(t), "{t}");
+        }
+    }
 
     #[test]
     fn combos() {

@@ -1428,6 +1428,7 @@ impl App {
         let left = timeout.saturating_sub(a.received_at.elapsed()).as_secs();
         let tool = a.tool_name.clone();
         let rule = a.matched_rule.clone();
+        let purpose = a.purpose.clone();
         let mut lines: Vec<&str> = a.summary.lines().take(APPROVAL_LINES).collect();
         if a.summary.lines().count() > APPROVAL_LINES {
             lines.push("…");
@@ -1466,10 +1467,16 @@ impl App {
                             ui.add(egui::Label::new(egui::RichText::new(summary).font(ui::mono(12.0)).color(ui::pal().text)).wrap());
                         });
                     });
-                ui.add(
-                    egui::Label::new(egui::RichText::new(format!("Rule  {rule}")).font(ui::mono(10.5)).color(ui::pal().faint))
-                        .truncate(),
-                );
+                // What it is for, in Claude's words; the matched rule stays on hover.
+                if purpose.is_empty() {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(format!("Rule  {rule}")).font(ui::mono(10.5)).color(ui::pal().faint))
+                            .truncate(),
+                    );
+                } else {
+                    ui.add(egui::Label::new(egui::RichText::new(&purpose).font(ui::font(12.0)).color(ui::pal().dim)).truncate())
+                        .on_hover_text(format!("{purpose}\nRule: {rule}"));
+                }
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     let deny = ui::action_button(ui, "Block", ui::pal().red, true, true);

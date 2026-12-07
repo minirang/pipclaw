@@ -114,7 +114,7 @@ fn ask_without_gui_denies() {
 fn answering_server(decision: Decision) -> String {
     let sock = uniq_socket();
     ipc::serve(&sock, move |r| match r {
-        Request::Approval { id, tool_name, summary, matched_rule } => {
+        Request::Approval { id, tool_name, summary, matched_rule, .. } => {
             assert_eq!(tool_name, "Bash");
             assert_eq!(summary, "git push --force");
             assert!(!matched_rule.is_empty());
@@ -139,6 +139,24 @@ fn ask_with_gui_deny() {
     let o = run_hook(&bash("git push --force"), dir.path(), &answering_server(Decision::Deny));
     assert_eq!(o.decision, "deny");
     assert_eq!(o.reason, deny_message());
+}
+
+#[test]
+fn approval_carries_the_short_purpose_apart_from_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = uniq_socket();
+    ipc::serve(&sock, |r| match r {
+        Request::Approval { id, summary, purpose, .. } => {
+            let ok = summary == "git push --force" && purpose == "원격 저장소에 강제로 올리기";
+            Some(Response::Decision { id, decision: if ok { Decision::Allow } else { Decision::Deny } })
+        }
+        _ => None,
+    })
+    .unwrap();
+    let input = json!({"session_id": "s", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                       "tool_input": {"command": "git push --force", "description": "원격 저장소에 강제로 올리기"}})
+    .to_string();
+    assert_eq!(run_hook(&input, dir.path(), &sock).decision, "allow", "the window got the purpose separately");
 }
 
 #[test]

@@ -17,6 +17,8 @@ pub struct PendingApproval {
     pub tool_name: String,
     pub summary: String,
     pub matched_rule: String,
+    /// What the action is for, in a few words (may be empty).
+    pub purpose: String,
     /// When the hook's request arrived; the hook gives up `approval_timeout` later.
     pub received_at: Instant,
     reply: Sender<Decision>,
@@ -131,6 +133,7 @@ impl PendingApproval {
             tool_name: tool_name.into(),
             summary: summary.into(),
             matched_rule: matched_rule.into(),
+            purpose: String::new(),
             received_at: Instant::now(),
             reply: mpsc::channel().0,
             expired: Arc::new(AtomicBool::new(false)),
@@ -279,7 +282,7 @@ pub fn ipc_handler(
 ) -> impl Fn(Request) -> Option<Response> + Send + Sync + 'static {
     let pending = AtomicUsize::new(0);
     move |req| match req {
-        Request::Approval { id, tool_name, summary, matched_rule } => {
+        Request::Approval { id, tool_name, summary, matched_rule, purpose } => {
             pending.fetch_add(1, Ordering::SeqCst);
             let (reply, reply_rx) = mpsc::channel();
             let expired = Arc::new(AtomicBool::new(false));
@@ -287,6 +290,7 @@ pub fn ipc_handler(
                 tool_name,
                 summary,
                 matched_rule,
+                purpose,
                 received_at: Instant::now(),
                 reply,
                 expired: expired.clone(),
@@ -329,7 +333,7 @@ mod tests {
         (ipc_handler(tx, waker.clone(), timeout), rx, waker)
     }
     fn approval(id: u64) -> Request {
-        Request::Approval { id, tool_name: "Bash".into(), summary: "rm a".into(), matched_rule: "r".into() }
+        Request::Approval { id, tool_name: "Bash".into(), summary: "rm a".into(), matched_rule: "r".into(), purpose: String::new() }
     }
 
     #[test]
@@ -397,6 +401,7 @@ mod tests {
             tool_name: "Bash".into(),
             summary: "rm a".into(),
             matched_rule: "r".into(),
+            purpose: String::new(),
             received_at: Instant::now(),
             reply,
             expired: Arc::new(AtomicBool::new(false)),
