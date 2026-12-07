@@ -1224,15 +1224,27 @@ impl App {
             ui.add_space(2.0);
             let buttons = 4.0 * 32.0;
             let hint = egui::RichText::new(self.placeholder()).color(ui::pal().faint);
-            let edit = ui.add_enabled(
-                !running && self.stt.is_none(),
-                egui::TextEdit::singleline(&mut self.input)
-                    .frame(egui::Frame::NONE)
-                    .font(ui::font(15.0))
-                    .text_color(ui::pal().text)
-                    .desired_width((ui.available_width() - buttons).max(60.0))
-                    .hint_text(hint),
-            );
+            // Long input scrolls sideways with a thin bar instead of hiding off the edge.
+            let field_w = (ui.available_width() - buttons).max(60.0);
+            let enabled = !running && self.stt.is_none();
+            let edit = egui::ScrollArea::horizontal()
+                .id_salt("input-scroll")
+                .max_width(field_w)
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
+                    ui.add_enabled(
+                        enabled,
+                        egui::TextEdit::singleline(&mut self.input)
+                            .frame(egui::Frame::NONE)
+                            .font(ui::font(15.0))
+                            .text_color(ui::pal().text)
+                            .clip_text(false)
+                            .desired_width(field_w)
+                            .hint_text(hint),
+                    )
+                })
+                .inner;
             // Hotkey/startup focus request: with an approval pending, [Block] gets it, not the input.
             if self.focus_input.swap(false, Ordering::Relaxed) {
                 if !self.approvals.is_empty() {

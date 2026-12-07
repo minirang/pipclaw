@@ -78,6 +78,9 @@ pub fn prepare(app: &mut App) {
     ];
     match demo.as_str() {
         "typing" => app.input = "Open Notepad and list my tasks for today".into(),
+        "typing-long" => {
+            app.input = "(예시) 다운로드 폴더에서 지난주에 받은 PDF만 골라 '정리' 폴더로 옮기고, 파일 이름 앞에 날짜를 붙인 다음 목록을 표로 보여줘".into()
+        }
         "running" => {
             app.state.remember("3f9a2c71-demo", "(sample) Sort PDFs", "C:/Users/me", now - 30);
             app.log = run_log;
