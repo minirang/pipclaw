@@ -435,6 +435,10 @@ mod tests {
         let home = Path::new("C:/Users/me");
         assert_eq!(short_dir(home, Some(home)), "~");
         assert_eq!(short_dir(Path::new("C:/Users/me/작업"), Some(home)), "작업");
+        // A drive root has no folder name: shown as it is.
+        #[cfg(windows)]
         assert_eq!(short_dir(Path::new("C:/"), Some(home)), "C:/");
+        #[cfg(unix)]
+        assert_eq!(short_dir(Path::new("/"), Some(home)), "/");
     }
 }

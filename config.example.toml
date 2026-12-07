@@ -26,8 +26,10 @@ workdir = ""
 hotkey = "Alt+Space"
 # Global hotkey that stops a running task at once (empty turns it off)
 stop_hotkey = "Ctrl+Alt+Q"
-# Window width (200 to 1200)
+# Window width (200 to 1200) and height of the conversation area (100 to
+# 1400); both also change by dragging the window's bottom-right corner
 width = 440.0
+log_height = 270.0
 # Window opacity (0.2 to 1.0)
 opacity = 0.95
 # Read Claude's final answers aloud

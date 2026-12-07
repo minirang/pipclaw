@@ -379,9 +379,34 @@ fn visible_windows() -> Vec<(windows_sys::Win32::Foundation::HWND, String)> {
     out
 }
 
-/// Titles of visible top-level windows, front to back.
+/// Whether `hwnd` is a window a person would call an app window: not
+/// hidden by the system (cloaked: other virtual desktops, suspended Store
+/// apps, input panels), not a tool window, not the desktop itself.
+fn is_app_window(hwnd: windows_sys::Win32::Foundation::HWND, title: &str) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_TOOLWINDOW};
+    if title == "Program Manager" {
+        return false;
+    }
+    let mut cloaked = 0u32;
+    // SAFETY: plain Win32 queries; the out pointer and size match.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOOLWINDOW != 0 {
+            return false;
+        }
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, &mut cloaked as *mut u32 as *mut _, 4);
+    }
+    cloaked == 0
+}
+
+/// Titles of open app windows, front to back (not pipclaw's own).
 pub fn list_windows() -> anyhow::Result<Vec<String>> {
-    Ok(visible_windows().into_iter().map(|(_, t)| t).collect())
+    Ok(visible_windows()
+        .into_iter()
+        .filter(|(h, t)| is_app_window(*h, t) && !is_pipclaw_window(*h))
+        .map(|(_, t)| t)
+        .collect())
 }
 
 /// Bring the first window whose title contains `needle` (case-insensitive)
@@ -403,6 +428,142 @@ pub fn focus_window(needle: &str) -> anyhow::Result<String> {
         }
     }
     Ok(title)
+}
+
+/// Whether `hwnd` belongs to a pipclaw process (the window, not an app Claude works in).
+fn is_pipclaw_window(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let Ok(me) = std::env::current_exe() else { return false };
+    let mut pid = 0u32;
+    // SAFETY: plain Win32 calls; the buffer length passed matches the buffer and
+    // the process handle is closed before returning.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == std::process::id() {
+            return true;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(process);
+        // By program name, not full path: a copy built or installed elsewhere is pipclaw too.
+        let stem = |p: &std::path::Path| p.file_stem().map(|s| s.to_string_lossy().to_lowercase());
+        ok && stem(std::path::Path::new(&String::from_utf16_lossy(&buf[..len as usize]))) == stem(&me)
+    }
+}
+
+/// Screen rectangles (x, y, w, h) of pipclaw's own visible windows.
+pub fn own_window_rects() -> Vec<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    visible_windows()
+        .into_iter()
+        .filter(|(h, _)| is_pipclaw_window(*h))
+        .filter_map(|(h, _)| {
+            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            // SAFETY: h came from EnumWindows just now; r is a valid out pointer.
+            (unsafe { GetWindowRect(h, &mut r) } != 0).then_some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+        })
+        .collect()
+}
+
+/// The window Claude means: the first whose title contains `needle`, or else
+/// the frontmost one that is not pipclaw's own.
+fn target_window(needle: Option<&str>) -> anyhow::Result<(windows_sys::Win32::Foundation::HWND, String)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+    let windows = visible_windows();
+    let found = match needle.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => {
+            let n = n.to_lowercase();
+            windows.into_iter().find(|(_, t)| t.to_lowercase().contains(&n))
+        }
+        None => {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST};
+            // SAFETY: plain Win32 queries on handles that came from EnumWindows just now.
+            let usable = |h: windows_sys::Win32::Foundation::HWND| unsafe { IsIconic(h) } == 0 && !is_pipclaw_window(h);
+            let windows: Vec<_> = windows.into_iter().filter(|(h, t)| is_app_window(*h, t)).collect();
+            let floating = |h| {
+                let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+                ex & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW) != 0
+            };
+            // The window the user was working in, unless that is pipclaw; then the
+            // frontmost normal app, passing over always-on-top toolbars and overlays.
+            let fg = unsafe { GetForegroundWindow() };
+            windows
+                .iter()
+                .find(|(h, _)| *h == fg && usable(*h))
+                .or_else(|| windows.iter().find(|(h, _)| usable(*h) && !floating(*h)))
+                .or_else(|| windows.iter().find(|(h, _)| usable(*h)))
+                .cloned()
+        }
+    };
+    found.ok_or_else(|| match needle {
+        Some(n) => anyhow::anyhow!("no window title contains '{n}'"),
+        None => anyhow::anyhow!("there is no open window"),
+    })
+}
+
+/// Controls of the window Claude means, read through UI Automation: buttons,
+/// fields, links, list items, … with their on-screen rectangles. A frozen app
+/// can stall UI Automation, so the walk runs on its own thread with a deadline.
+pub fn ui_elements(window: Option<&str>) -> anyhow::Result<(String, Vec<super::UiElement>)> {
+    let (hwnd, title) = target_window(window)?;
+    let handle = hwnd as isize;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(walk_elements(handle));
+    });
+    let list = rx
+        .recv_timeout(std::time::Duration::from_secs(8))
+        .map_err(|_| anyhow::anyhow!("'{title}' did not answer in time (it may be busy); use a screenshot instead"))??;
+    Ok((title, list))
+}
+
+fn walk_elements(hwnd: isize) -> anyhow::Result<Vec<super::UiElement>> {
+    use uiautomation::types::{ControlType, Handle, TreeScope, UIProperty};
+    use uiautomation::variants::Variant;
+    let auto = uiautomation::UIAutomation::new()?;
+    let root = auto.element_from_handle(Handle::from(hwnd))?;
+    let cache = auto.create_cache_request()?;
+    for p in [UIProperty::Name, UIProperty::ControlType, UIProperty::BoundingRectangle, UIProperty::IsEnabled, UIProperty::ValueValue] {
+        cache.add_property(p)?;
+    }
+    let visible = auto.create_property_condition(UIProperty::IsOffscreen, Variant::from(false), None)?;
+    let found = root.find_all_build_cache(TreeScope::Descendants, &visible, &cache)?;
+    let mut out = Vec::new();
+    for e in found {
+        let Ok(kind) = e.get_cached_control_type() else { continue };
+        let role = super::ui_role(&format!("{kind:?}"));
+        let Some(role) = role else { continue };
+        let Ok(r) = e.get_cached_bounding_rectangle() else { continue };
+        let (x, y, w, h) = (r.get_left(), r.get_top(), r.get_right() - r.get_left(), r.get_bottom() - r.get_top());
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        let name = e.get_cached_name().unwrap_or_default();
+        let value = e
+            .get_cached_property_value(UIProperty::ValueValue)
+            .ok()
+            .and_then(|v| TryInto::<String>::try_into(&v).ok())
+            .unwrap_or_default();
+        let enabled = e
+            .get_cached_property_value(UIProperty::IsEnabled)
+            .ok()
+            .and_then(|v| TryInto::<bool>::try_into(&v).ok())
+            .unwrap_or(true);
+        let text_entry = matches!(kind, ControlType::Edit | ControlType::Document | ControlType::ComboBox);
+        if name.trim().is_empty() && value.trim().is_empty() && !text_entry {
+            continue;
+        }
+        out.push(super::UiElement { role, name, value, x, y, w, h, enabled });
+    }
+    Ok(out)
 }
 
 /// The foreground window if it belongs to another process (as an opaque handle).

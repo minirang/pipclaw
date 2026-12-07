@@ -85,13 +85,110 @@ fn markdown(ui: &mut Ui, cache: &mut CommonMarkCache, text: &str, color: egui::C
     });
 }
 
-/// Draw the entries; the last tool call spins while `running`.
-pub fn show(ui: &mut Ui, entries: &[Entry], running: bool, cache: &mut CommonMarkCache) {
+/// What the user asked for on an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Copy(usize),
+    /// Read entry n aloud (again).
+    Speak(usize),
+    StopSpeaking,
+}
+
+/// Remembers how tall each entry was, so a long conversation only draws the
+/// part on screen (the rest is empty space of the right height).
+#[derive(Default)]
+pub struct View {
+    heights: Vec<f32>,
+    width: f32,
+    /// Entry under the pointer last frame (its actions are shown).
+    hovered: Option<usize>,
+    /// Answer just copied, for a short "Copied".
+    copied: Option<(usize, std::time::Instant)>,
+}
+
+/// Entries this far outside the visible area are still drawn, so scrolling
+/// a little never shows a blank.
+const OVERDRAW: f32 = 400.0;
+
+impl View {
+    /// Forget measurements (the log was replaced).
+    pub fn reset(&mut self) {
+        self.heights.clear();
+        self.hovered = None;
+    }
+
+    /// The first `n` entries were dropped from the log.
+    pub fn drop_front(&mut self, n: usize) {
+        self.heights.drain(..n.min(self.heights.len()));
+        self.hovered = None;
+    }
+
+    pub fn copied(&mut self, index: usize) {
+        self.copied = Some((index, std::time::Instant::now()));
+    }
+
+    /// Whether entry `i` at `top` (content coordinates) needs drawing to fill `visible`.
+    fn needs_draw(&self, i: usize, top: f32, visible: egui::Rect) -> bool {
+        match self.heights.get(i).copied().filter(|h| h.is_finite()) {
+            Some(h) => top + h >= visible.top() - OVERDRAW && top <= visible.bottom() + OVERDRAW,
+            None => true,
+        }
+    }
+}
+
+/// How the log is drawn this frame.
+pub struct Look<'a> {
+    pub running: bool,
+    /// Entry being read aloud.
+    pub speaking: Option<usize>,
+    pub cache: &'a mut CommonMarkCache,
+    pub view: &'a mut View,
+}
+
+/// Draw the entries inside a `ScrollArea::show_viewport` (`visible` is its
+/// viewport); the last tool call spins while running. Returns what the user
+/// clicked on an answer.
+pub fn show(ui: &mut Ui, visible: egui::Rect, entries: &[Entry], look: Look) -> Option<Action> {
+    let Look { running, speaking, cache, view } = look;
+    let width = ui.available_width();
+    if (width - view.width).abs() > 0.5 || view.heights.len() > entries.len() {
+        view.reset();
+        view.width = width;
+    }
+    view.heights.resize(entries.len(), f32::NAN);
     let last_tool = entries.iter().rposition(|e| matches!(e, Entry::Tool { .. }));
     let tail_is_tool = last_tool.is_some_and(|i| i + 1 == entries.len());
+    let last_answer = entries.iter().rposition(|e| matches!(e, Entry::Result { .. }));
+    let origin = ui.cursor().top();
+    let mut action = None;
+    let mut hovered = None;
     for (i, e) in entries.iter().enumerate() {
+        let top = ui.cursor().top();
+        if !view.needs_draw(i, top - origin, visible) {
+            ui.add_space(view.heights[i]);
+            continue;
+        }
         let spinning = running && tail_is_tool && Some(i) == last_tool;
-        entry(ui, e, spinning, cache, i);
+        let tools = AnswerTools {
+            show: view.hovered == Some(i) || last_answer == Some(i) || speaking == Some(i),
+            speaking: speaking == Some(i),
+            copied: view.copied.is_some_and(|(c, t)| c == i && t.elapsed().as_secs_f32() < 1.5),
+        };
+        if let Some(a) = entry(ui, e, spinning, cache, i, tools) {
+            action = Some(a);
+        }
+        let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
+        if ui.rect_contains_pointer(rect) {
+            hovered = Some(i);
+        }
+        view.heights[i] = ui.cursor().top() - top;
+    }
+    if hovered != view.hovered {
+        view.hovered = hovered;
+        ui.ctx().request_repaint();
+    }
+    if view.copied.is_some_and(|(_, t)| t.elapsed().as_secs_f32() < 1.6) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
     }
     if running && !tail_is_tool {
         ui.horizontal(|ui| {
@@ -99,6 +196,22 @@ pub fn show(ui: &mut Ui, entries: &[Entry], running: bool, cache: &mut CommonMar
             ui.label(RichText::new("Thinking…").font(ui::font(12.0)).color(ui::pal().faint));
         });
     }
+    action
+}
+
+/// The small actions under an answer.
+#[derive(Clone, Copy)]
+struct AnswerTools {
+    /// Shown (else only their space is kept, so nothing jumps on hover).
+    show: bool,
+    speaking: bool,
+    copied: bool,
+}
+
+fn text_action(ui: &mut Ui, label: &str, tip: &str, color: egui::Color32) -> bool {
+    ui.add(egui::Button::new(RichText::new(label).font(ui::font(11.0)).color(color)).frame(false).small())
+        .on_hover_text(tip)
+        .clicked()
 }
 
 fn icon_slot(ui: &mut Ui, icon: Icon, color: egui::Color32) {
@@ -121,7 +234,8 @@ fn barred(ui: &mut Ui, color: egui::Color32, add: impl FnOnce(&mut Ui)) {
     );
 }
 
-fn entry(ui: &mut Ui, e: &Entry, spinning: bool, cache: &mut CommonMarkCache, index: usize) {
+fn entry(ui: &mut Ui, e: &Entry, spinning: bool, cache: &mut CommonMarkCache, index: usize, tools: AnswerTools) -> Option<Action> {
+    let mut action = None;
     match e {
         Entry::Thinking(t) => {
             let first = t.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
@@ -174,9 +288,30 @@ fn entry(ui: &mut Ui, e: &Entry, spinning: bool, cache: &mut CommonMarkCache, in
                     (true, false) => format!("Ended with an error · {meta}"),
                     (false, _) => meta.clone(),
                 };
-                if !line.is_empty() {
-                    ui.label(RichText::new(line).font(ui::font(11.0)).color(ui::pal().faint));
-                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.set_min_height(18.0);
+                    if !line.is_empty() {
+                        ui.label(RichText::new(line).font(ui::font(11.0)).color(ui::pal().faint));
+                    }
+                    if !tools.show || text.trim().is_empty() {
+                        return;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let c = ui::pal().dim;
+                        if tools.speaking {
+                            if text_action(ui, "Stop reading", "Stop reading this answer aloud", ui::pal().accent) {
+                                action = Some(Action::StopSpeaking);
+                            }
+                        } else if text_action(ui, "Read aloud", "Read this answer aloud", c) {
+                            action = Some(Action::Speak(index));
+                        }
+                        let copy = if tools.copied { "Copied" } else { "Copy" };
+                        if text_action(ui, copy, "Copy this answer (markdown)", c) {
+                            action = Some(Action::Copy(index));
+                        }
+                    });
+                });
             });
         }
         Entry::Notice(t) => {
@@ -207,6 +342,7 @@ fn entry(ui: &mut Ui, e: &Entry, spinning: bool, cache: &mut CommonMarkCache, in
         }
         Entry::Screenshot(None) => {}
     }
+    action
 }
 
 #[cfg(test)]

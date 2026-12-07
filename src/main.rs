@@ -30,7 +30,13 @@ fn main() {
     if let Some(args) = cli.action {
         std::process::exit(pipclaw::action::run_action(args));
     } else if let Err(e) = pipclaw::app::run_gui() {
+        // Started by double-click there is no console: say it in a dialog.
         eprintln!("{e:#}");
+        rfd::MessageDialog::new()
+            .set_title("pipclaw could not start")
+            .set_description(format!("{e:#}"))
+            .set_level(rfd::MessageLevel::Error)
+            .show();
         std::process::exit(1);
     }
 }

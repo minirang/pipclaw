@@ -3,7 +3,9 @@
 //! claude CLI or a person at the screen.
 //!
 //! `PIPCLAW_SHOT=out.png PIPCLAW_DEMO=<state>` where state is one of
-//! `idle`, `typing`, `running`, `done`, `approval`, `settings`, `error`, `computer`.
+//! `idle`, `typing`, `running`, `done`, `approval`, `settings`, `error`,
+//! `computer`, `history`, `sessions` (list open), `reopen` (long finished
+//! conversation), `stopping`.
 //! Point `PIPCLAW_CONFIG_DIR` / `PIPCLAW_SOCKET` at scratch values so
 //! the real config and a running instance are left alone.
 
@@ -41,6 +43,11 @@ impl Shot {
 
 fn ago(secs: u64) -> Instant {
     Instant::now().checked_sub(Duration::from_secs(secs)).unwrap_or_else(Instant::now)
+}
+
+/// Whether the preview shows `demo` (e.g. to open a menu by itself).
+pub fn is(app: &App, demo: &str) -> bool {
+    app.shot.as_ref().is_some_and(|s| s.demo.trim_end_matches("-light") == demo)
 }
 
 /// Fill the app with the canned state.
@@ -105,7 +112,38 @@ pub fn prepare(app: &mut App) {
             p.received_at = ago(19);
             app.approvals.push(p, ago(2));
         }
-        "settings" => app.show_settings = true,
+        "settings" | "settings-more" => app.show_settings = true,
+        "sessions" => {
+            app.state.remember("old-3", "(sample) A very long conversation title that would not fit next to the time and the delete button", "C:/Users/me", now - 60 * 7);
+            app.state.remember("3f9a2c71-demo", "(sample) Sort PDFs", "C:/Users/me", now - 30);
+            app.log = run_log;
+            app.mode = Mode::Done;
+        }
+        "reopen" => {
+            app.state.remember("old-1", "(sample) Weekly report", "C:/Users/me", now - 3600);
+            let mut t = String::new();
+            for i in 1..=40 {
+                t.push_str(&format!(r#"{{"type":"user","message":{{"content":"(sample) question {i}"}}}}"#));
+                t.push('\n');
+                let a = format!("Answer {i}: **done**.\n\n- point a\n- point b");
+                t.push_str(&serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":a}]}}).to_string());
+                t.push('\n');
+            }
+            t.push_str(r#"{"type":"user","message":{"content":"(sample) Summarize the week"}}"#);
+            t.push('\n');
+            let long: Vec<String> = (1..=12).map(|n| format!("{n}. Item number {n} of the weekly summary, long enough to wrap onto a second line in a narrow window.")).collect();
+            t.push_str(&serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":format!("## Weekly summary\n\n{}\n\n**The end of the answer.**", long.join("\n"))}]}}).to_string());
+            app.log = crate::history::from_transcript(&t);
+            app.mode = Mode::Done;
+        }
+        "stopping" => {
+            app.state.remember("3f9a2c71-demo", "(sample) Sort PDFs", "C:/Users/me", now - 30);
+            app.log = run_log;
+            app.log.push(Entry::Info("Stopped".into()));
+            app.log.push(Entry::User("(sample) Just list them instead".into()));
+            app.log.push(Entry::Result { text: "There are **4 PDFs** from last week.".into(), meta: "3.1s · 1 turn".into(), is_error: false });
+            app.mode = Mode::Done;
+        }
         "history" => {
             app.state.remember("old-1", "Exchange rate in the browser", "C:/Users/me", now - 3600 * 3);
             app.log = crate::history::from_transcript(concat!(

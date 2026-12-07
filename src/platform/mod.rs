@@ -23,6 +23,35 @@ pub struct Monitor {
     pub primary: bool,
 }
 
+/// A control in an app window (button, field, link, …), in virtual-screen pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiElement {
+    /// Lower-case kind: button, edit, hyperlink, listitem, …
+    pub role: String,
+    pub name: String,
+    /// Current text of fields that have one.
+    pub value: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub enabled: bool,
+}
+
+impl UiElement {
+    pub fn center(&self) -> (i32, i32) {
+        (self.x + self.w / 2, self.y + self.h / 2)
+    }
+}
+
+/// Role to show for a UI Automation control type name (`Button`, `Edit`, …);
+/// `None` for layout containers and decorations, which only add noise.
+#[allow(dead_code)] // used by the Windows reader only
+pub(crate) fn ui_role(kind: &str) -> Option<String> {
+    const SKIP: &[&str] = &["Pane", "Group", "Custom", "Window", "Separator", "ScrollBar", "Thumb", "TitleBar", "ToolTip", "Image", "StatusBar", "Header", "Table", "Tree", "List", "DataGrid", "ToolBar", "Tab", "Menu", "MenuBar", "Calendar", "SemanticZone", "AppBar"];
+    (!SKIP.contains(&kind)).then(|| kind.to_lowercase())
+}
+
 /// Primary display first, then left to right, top to bottom.
 pub(crate) fn sort_monitors(list: &mut [Monitor]) {
     list.sort_by_key(|m| (!m.primary, m.x, m.y));
@@ -256,6 +285,14 @@ pub fn korean_font_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ui_roles_skip_containers() {
+        assert_eq!(super::ui_role("Button").as_deref(), Some("button"));
+        assert_eq!(super::ui_role("ListItem").as_deref(), Some("listitem"));
+        assert_eq!(super::ui_role("Pane"), None);
+        assert_eq!(super::ui_role("Group"), None);
+    }
+
     use super::*;
     use InputEdge::*;
 

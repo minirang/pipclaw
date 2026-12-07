@@ -22,11 +22,34 @@ use crate::ipc::{self, Decision};
 const PAD: f32 = 8.0;
 const BAR: f32 = 46.0;
 const STATUS: f32 = 34.0;
-const LOG: f32 = 270.0;
+/// Limits for resizing by the corner grip: not too small to use, not so big
+/// that the PIP window stops being a small window.
+const MIN_WIDTH: f32 = 360.0;
+const MAX_WIDTH: f32 = 760.0;
+const MIN_LOG: f32 = 140.0;
+const MAX_LOG_H: f32 = 560.0;
+/// Size of the resize grip in the bottom-right corner.
+const GRIP: f32 = 14.0;
+/// A size change this soon after our own resize command is that command.
+const RESIZE_SETTLE: Duration = Duration::from_millis(400);
+/// Time an interrupted turn has to end before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(3);
 const APPROVAL: f32 = 206.0;
+/// Tallest and shortest the settings panel may make the window grow.
 const SETTINGS: f32 = 474.0;
+const MIN_SETTINGS: f32 = 160.0;
 /// Most entries kept in the window during a long run.
 const MAX_LOG: usize = 1500;
+/// How long an idle claude is kept running for the next prompt.
+const KEEP_WARM: Duration = Duration::from_secs(10 * 60);
+
+/// How claude would be launched: its arguments (resuming the current
+/// session), what identifies the launch apart from the session, and where.
+struct Launch {
+    args: Vec<String>,
+    key: String,
+    cwd: PathBuf,
+}
 /// Bytes of claude's stderr kept for error recognition.
 const STDERR_KEEP: usize = 32 * 1024;
 /// Max summary lines shown in the approval panel.
@@ -43,12 +66,12 @@ pub enum Mode {
 
 /// Window height: the bar, then (settings | status + log) when expanded,
 /// plus the approval card while one is pending.
-pub fn target_height(expanded: bool, approval: bool, settings: bool) -> f32 {
+pub fn target_height(expanded: bool, approval: bool, settings: Option<f32>, log: f32) -> f32 {
     let mut h = BAR + 2.0 * PAD;
-    if settings {
-        h += SETTINGS;
+    if let Some(panel) = settings {
+        h += panel.clamp(MIN_SETTINGS, SETTINGS);
     } else if expanded {
-        h += STATUS + LOG;
+        h += STATUS + log.clamp(MIN_LOG, MAX_LOG_H);
     }
     if approval {
         h += APPROVAL;
@@ -60,7 +83,18 @@ pub struct App {
     pub mode: Mode,
     pub input: String,
     pub log: Vec<Entry>,
+    /// The claude process: working on a turn while `mode` is Running, else
+    /// idle and waiting for the next prompt (or warmed up ahead of it).
     pub run: Option<RunHandle>,
+    /// What `run` was launched with (see `Launch::key`) and the session it serves.
+    run_key: String,
+    run_session: Option<String>,
+    /// When `run` last went idle; it is let go after `KEEP_WARM`.
+    idle_since: Option<Instant>,
+    /// Launch that ended on its own while idle: not warmed up again for it.
+    warm_failed: Option<String>,
+    /// Warm claude up while the user types (off for window previews).
+    warm: bool,
     pub state: State,
     pub config: Config,
     pub visible: Arc<AtomicBool>,
@@ -91,9 +125,23 @@ pub struct App {
     pub(crate) stt: Option<SttRun>,
     /// Parsed markdown of answers, reused across frames.
     md_cache: egui_commonmark::CommonMarkCache,
-    /// Speech for the last answer, killed when a new run starts or on stop.
+    /// Entry heights, so only the visible part of the log is drawn.
+    view: timeline::View,
+    /// Speech for an answer, killed when a new run starts or on stop.
     speaker: Option<std::process::Child>,
+    /// Log entry being read aloud.
+    speaking: Option<usize>,
+    /// When Stop asked claude to end the turn; it is killed if it doesn't.
+    stopping: Option<Instant>,
     last_height: f32,
+    /// When we last resized the window ourselves (later changes are the user's).
+    last_resize_cmd: Instant,
+    /// Size the user dragged to, saved once it has settled.
+    size_dirty: Option<Instant>,
+    /// Height the settings panel took last frame.
+    settings_h: f32,
+    /// Height limits last given to the system for resizing (min, max).
+    size_limits: (f32, f32),
     ctx: egui::Context,
     /// Kept alive for the lifetime of the app; dropping the manager unregisters the hotkeys.
     keys: Option<GlobalHotKeyManager>,
@@ -188,13 +236,41 @@ impl PosTracker {
     }
 }
 
+/// Answer text for reading aloud: markdown marks and link targets removed.
+fn speakable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("```") || t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) && !t.is_empty() {
+            continue; // code fences and table rules
+        }
+        let t = t.trim_start_matches(['#', '>', ' ']).trim_start_matches("- ").trim_start_matches("* ");
+        let mut rest = t;
+        // [label](url) -> label
+        while let Some(open) = rest.find('[') {
+            match (rest[open..].find("]("), rest[open..].find(')')) {
+                (Some(mid), Some(close)) if mid < close => {
+                    out.push_str(&rest[..open]);
+                    out.push_str(&rest[open + 1..open + mid]);
+                    rest = &rest[open + close + 1..];
+                }
+                _ => break,
+            }
+        }
+        out.push_str(rest);
+        out.push('\n');
+    }
+    out.chars().filter(|c| !matches!(c, '*' | '`' | '_' | '|' | '~')).collect::<String>().trim().to_string()
+}
+
 /// Window fill with the configured opacity applied to its alpha.
 fn panel_fill(base: Color32, opacity: f32) -> Color32 {
     base.gamma_multiply(opacity.clamp(0.0, 1.0))
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, config: Config, waker: Waker, gui_rx: Receiver<GuiMsg>) -> Self {
+    /// `notes` are shown in the log at start (welcome, settings problems).
+    fn new(cc: &eframe::CreationContext<'_>, config: Config, waker: Waker, gui_rx: Receiver<GuiMsg>, notes: Vec<Entry>) -> Self {
         ui::install_fonts(&cc.egui_ctx);
         ui::set_theme(&cc.egui_ctx, config.ui.theme == "light");
         let _ = waker.ctx.set(cc.egui_ctx.clone());
@@ -261,6 +337,11 @@ impl App {
             input: String::new(),
             log,
             run: None,
+            run_key: String::new(),
+            run_session: None,
+            idle_since: None,
+            warm_failed: None,
+            warm: !quiet,
             state: State::load(),
             config,
             visible,
@@ -282,8 +363,15 @@ impl App {
             claude_check,
             stt: None,
             md_cache: Default::default(),
+            view: timeline::View::default(),
             speaker: None,
+            speaking: None,
+            stopping: None,
             last_height: -1.0,
+            last_resize_cmd: Instant::now(),
+            size_dirty: None,
+            size_limits: (0.0, 0.0),
+            settings_h: 300.0,
             ctx: cc.egui_ctx.clone(),
             keys,
             toggle_key,
@@ -300,6 +388,16 @@ impl App {
         };
         if app.log.is_empty() && app.state.session_id.is_some() {
             app.load_history();
+            // Reopened after a finished task: show where the conversation ended.
+            if !app.log.is_empty() {
+                app.mode = Mode::Done;
+            }
+        }
+        if !notes.is_empty() {
+            for n in notes {
+                app.push(n);
+            }
+            app.mode = Mode::Done;
         }
         #[cfg(feature = "shot")]
         crate::shot::prepare(&mut app);
@@ -310,6 +408,8 @@ impl App {
     /// new conversation).
     fn load_history(&mut self) {
         self.log.clear();
+        self.view.reset();
+        self.speaking = None;
         let Some(id) = self.state.session_id.clone() else { return };
         match crate::history::load(&id) {
             Some(entries) if !entries.is_empty() => self.log = entries,
@@ -327,8 +427,18 @@ impl App {
         self.log.push(e);
         // Long runs: the window shows the recent part; drop the oldest entries.
         if self.log.len() > MAX_LOG {
-            self.log.drain(..self.log.len() - MAX_LOG);
+            let n = self.log.len() - MAX_LOG;
+            self.log.drain(..n);
+            self.view.drop_front(n);
+            self.speaking = self.speaking.and_then(|i| i.checked_sub(n));
         }
+    }
+
+    /// Empty the log (a new conversation).
+    fn clear_log(&mut self) {
+        self.log.clear();
+        self.view.reset();
+        self.speaking = None;
     }
 
     /// Show the latest screenshot Claude took; older ones drop their texture
@@ -367,6 +477,12 @@ impl App {
                 spec.parse::<HotKey>().map_err(|e| anyhow::anyhow!("{spec}: {e}"))?;
             }
         }
+        // Unchanged keys stay as they are, so a taken hotkey never blocks other settings.
+        if new.ui.hotkey == self.config.ui.hotkey && new.ui.stop_hotkey == self.config.ui.stop_hotkey {
+            new.save_to(&Config::path())?;
+            self.adopt(new);
+            return Ok(());
+        }
         if self.keys.is_none() {
             self.keys = Some(GlobalHotKeyManager::new().map_err(|e| anyhow::anyhow!("global hotkeys are unavailable: {e}"))?);
         }
@@ -403,12 +519,17 @@ impl App {
         };
         (self.toggle_key, self.stop_key) = (toggle, stop);
         install_handler(toggle, stop, &self.key_flags());
+        self.adopt(new);
+        Ok(())
+    }
+
+    /// Take a saved config into use.
+    fn adopt(&mut self, new: Config) {
         self.claude_check = check_claude(&new);
         ui::set_theme(&self.ctx, new.ui.theme == "light");
         self.config = new;
         self.last_height = -1.0; // force a resize for the new width
         self.ctx.request_repaint();
-        Ok(())
     }
 
     fn run_menu_action(&mut self, action: MenuAction) {
@@ -500,8 +621,12 @@ impl App {
                 self.focus_input.store(true, Ordering::Relaxed);
             }
             MenuAction::ForgetSession(id) => {
+                let was_current = self.state.session_id.as_deref() == Some(&id);
                 self.state.forget(&id);
-                if let Err(e) = self.state.save() {
+                if was_current {
+                    // Its conversation is gone from the list: start fresh.
+                    self.new_session();
+                } else if let Err(e) = self.state.save() {
                     self.show_error(format!("Could not save the session list: {e}"));
                 }
             }
@@ -526,6 +651,89 @@ impl App {
         }
     }
 
+    /// Whether this is the window preview of `demo` (feature `shot`).
+    fn preview_is(&self, _demo: &str) -> bool {
+        #[cfg(feature = "shot")]
+        return crate::shot::is(self, _demo);
+        #[cfg(not(feature = "shot"))]
+        false
+    }
+
+    /// Height of the settings panel while it is shown.
+    fn settings_shown(&self) -> Option<f32> {
+        self.show_settings.then_some(self.settings_h)
+    }
+
+    /// Corner grip that resizes the window (it has no frame to drag).
+    fn resize_grip(&mut self, ui: &mut egui::Ui) {
+        let r = ui.ctx().content_rect();
+        let rect = egui::Rect::from_min_max(r.max - egui::vec2(GRIP, GRIP), r.max);
+        let resp = ui.interact(rect, egui::Id::unique("resize-grip"), egui::Sense::drag());
+        let color = if resp.hovered() || resp.dragged() { ui::pal().text } else { ui::pal().faint };
+        let p = ui.painter();
+        for k in [4.0, 8.0] {
+            p.line_segment(
+                [egui::pos2(r.max.x - 3.0, r.max.y - 3.0 - k), egui::pos2(r.max.x - 3.0 - k, r.max.y - 3.0)],
+                Stroke::new(1.2, color),
+            );
+        }
+        let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeSouthEast).on_hover_text("Drag to resize");
+        if resp.drag_started() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(egui::ResizeDirection::SouthEast));
+        }
+    }
+
+    /// Take over a size the user dragged the window to (width, and the log
+    /// height when the log is what is showing), within limits, and save it
+    /// once it has settled.
+    fn follow_user_resize(&mut self, ctx: &egui::Context, expanded: bool) {
+        let Some(inner) = ctx.input(|i| i.viewport().inner_rect) else { return };
+        let size = inner.size();
+        if self.last_resize_cmd.elapsed() > RESIZE_SETTLE && self.last_height > 0.0 {
+            let width = size.x.clamp(MIN_WIDTH, MAX_WIDTH);
+            let log_shown = expanded && !self.show_settings;
+            let approval = if self.approvals.is_empty() { 0.0 } else { APPROVAL };
+            let log = size.y - (BAR + 2.0 * PAD + STATUS + approval);
+            let mut changed = false;
+            if (width - self.config.ui.width).abs() > 1.0 {
+                self.config.ui.width = width;
+                changed = true;
+            }
+            if log_shown && (size.y - self.last_height).abs() > 1.0 {
+                self.config.ui.log_height = log.clamp(MIN_LOG, MAX_LOG_H);
+                changed = true;
+            }
+            if changed {
+                self.size_dirty = Some(Instant::now());
+            }
+            // Follow the drag; the system keeps it within the limits set in
+            // `ui`. Only if it still ended up off (limits applied late) is
+            // the size put back, once the drag has stopped.
+            let target = target_height(expanded, !self.approvals.is_empty(), self.settings_shown(), self.config.ui.log_height);
+            let off = (target - size.y).abs() > 1.0 || (width - size.x).abs() > 1.0;
+            let dragging = ctx.input(|i| i.pointer.any_down());
+            if off && !dragging && !changed {
+                self.last_height = -1.0;
+            } else if !off {
+                self.last_height = target;
+            }
+        } else {
+            ctx.request_repaint_after(RESIZE_SETTLE);
+        }
+        if let Some(t) = self.size_dirty {
+            if t.elapsed() >= Duration::from_millis(800) {
+                self.size_dirty = None;
+                if self.tracks_position()
+                    && let Err(e) = Config::save_size(self.config.ui.width, self.config.ui.log_height)
+                {
+                    eprintln!("could not save the window size: {e:#}");
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(850));
+            }
+        }
+    }
+
     fn save_position(&mut self, pos: [f32; 2]) {
         if let Err(e) = Config::save_position(pos) {
             eprintln!("could not save the window position: {e:#}");
@@ -534,61 +742,128 @@ impl App {
         }
     }
 
+    /// Everything claude would be launched with now, without a prompt.
+    fn launch(&self) -> anyhow::Result<Launch> {
+        // Every run gets our PreToolUse hook; without it there is no policy, so don't run.
+        let exe = std::env::current_exe()
+            .map_err(|e| anyhow::anyhow!("Cannot attach the security hook: the program path is unknown ({e})"))?;
+        let settings = claude::hook_settings_json(&exe);
+        let agent_prompt = crate::prompt::agent_prompt(&exe);
+        // A session resumes only from the folder it started in.
+        let cwd = self
+            .state
+            .current()
+            .map(|s| PathBuf::from(&s.cwd))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.config.workdir_path());
+        let mut mcp_configs = vec![crate::mcp::mcp_config_json(&exe)];
+        mcp_configs.extend(self.config.mcp_configs.iter().filter(|c| !c.trim().is_empty()).cloned());
+        let mut args = claude::RunArgs {
+            prompt: None,
+            model: Some(self.config.model.as_str()),
+            resume: None,
+            settings: Some(&settings),
+            mcp_configs,
+            system_prompt: Some(&agent_prompt),
+            extra: &self.config.extra_args,
+        };
+        let key = format!("{}\n{}\n{}", self.config.claude_path, cwd.display(), claude::build_args(&args).join("\n"));
+        args.resume = self.state.session_id.as_deref();
+        Ok(Launch { args: claude::build_args(&args), key, cwd })
+    }
+
+    /// Whether the claude we have can take the next prompt as launched now.
+    fn reusable(&self, key: &str) -> bool {
+        self.run.as_ref().is_some_and(|h| !h.exited())
+            && self.run_key == key
+            && self.run_session == self.state.session_id
+    }
+
+    /// Start claude for `launch`, idle until it gets a prompt. Any other
+    /// claude we had is let go first.
+    fn spawn_claude(&mut self, launch: Launch) -> anyhow::Result<()> {
+        self.let_go_claude();
+        let ctx = self.ctx.clone();
+        let h = claude::spawn(&self.config.claude_path, &launch.cwd, launch.args, move || ctx.request_repaint())?;
+        self.run = Some(h);
+        self.run_key = launch.key;
+        self.run_session = self.state.session_id.clone();
+        self.idle_since = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Release an idle claude; it exits by itself, and apps it opened stay.
+    fn let_go_claude(&mut self) {
+        if let Some(h) = self.run.take() {
+            h.let_go();
+        }
+        self.idle_since = None;
+    }
+
+    /// While the user types, start claude so it is ready when they press
+    /// Enter (startup takes a few seconds).
+    fn warm_up(&mut self) {
+        if !self.warm || self.mode == Mode::Running || self.input.trim().is_empty() || self.claude_check.is_err() {
+            return;
+        }
+        let Ok(launch) = self.launch() else { return };
+        if self.reusable(&launch.key) || self.warm_failed.as_deref() == Some(&launch.key) {
+            return;
+        }
+        let key = launch.key.clone();
+        if self.spawn_claude(launch).is_err() {
+            self.warm_failed = Some(key);
+        }
+    }
+
     fn start_run(&mut self, prompt: String) {
         self.hush();
         // A new conversation starts with an empty log; continuing one keeps it.
         if self.state.session_id.is_none() {
-            self.log.clear();
+            self.clear_log();
         }
+        self.stopping = None;
         self.stderr_buf.clear();
         self.saw_result = false;
         self.show_settings = false;
         self.push(Entry::User(prompt.clone()));
         self.resumed = self.state.session_id.is_some();
         self.run_took = None;
-        // Every run gets our PreToolUse hook; without it there is no policy, so don't run.
-        let (settings, mcp, agent_prompt) = match std::env::current_exe() {
-            Ok(exe) => (
-                claude::hook_settings_json(&exe),
-                crate::mcp::mcp_config_json(&exe),
-                crate::prompt::agent_prompt(&exe),
-            ),
+        let launch = match self.launch() {
+            Ok(l) => l,
             Err(e) => {
-                self.push(Entry::Error(format!("Cannot attach the security hook: the program path is unknown ({e})")));
+                self.push(Entry::Error(e.to_string()));
                 self.mode = Mode::Done;
                 return;
             }
         };
-        // A session resumes only from the folder it started in.
-        self.run_cwd = self
-            .state
-            .current()
-            .map(|s| PathBuf::from(&s.cwd))
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| self.config.workdir_path());
+        self.run_cwd = launch.cwd.clone();
         self.run_prompt = prompt.clone();
         self.run_remembered = false;
-        let mut mcp_configs = vec![mcp];
-        mcp_configs.extend(self.config.mcp_configs.iter().filter(|c| !c.trim().is_empty()).cloned());
-        let args = claude::build_args(&claude::RunArgs {
-            prompt: &prompt,
-            model: Some(self.config.model.as_str()),
-            resume: self.state.session_id.as_deref(),
-            settings: Some(&settings),
-            mcp_configs,
-            system_prompt: Some(&agent_prompt),
-            extra: &self.config.extra_args,
-        });
-        let ctx = self.ctx.clone();
-        match claude::spawn(&self.config.claude_path, &self.run_cwd, args, move || {
-            ctx.request_repaint()
-        }) {
-            Ok(h) => {
-                self.run = Some(h);
+        // Reuse the claude that is already up (warm, or idle after the last
+        // turn); otherwise start one. A dead pipe means it went away meanwhile:
+        // start a fresh one once.
+        let reused = self.reusable(&launch.key);
+        let mut sent = if reused {
+            self.run.as_ref().map_or(Err(anyhow::anyhow!("no claude")), |h| h.send(&prompt))
+        } else {
+            Err(anyhow::anyhow!("not started"))
+        };
+        if sent.is_err() {
+            sent = self.spawn_claude(launch).and_then(|_| {
+                self.run.as_ref().map_or(Err(anyhow::anyhow!("no claude")), |h| h.send(&prompt))
+            });
+        }
+        match sent {
+            Ok(()) => {
+                self.idle_since = None;
                 self.run_started = Some(Instant::now());
                 self.mode = Mode::Running;
             }
             Err(e) => {
+                if let Some(h) = self.run.take() {
+                    h.kill();
+                }
                 self.push(Entry::Error(e.to_string()));
                 self.mode = Mode::Done;
             }
@@ -596,11 +871,15 @@ impl App {
     }
 
     /// Read `text` aloud, replacing anything still being read.
-    fn say(&mut self, text: &str) {
+    /// Read log entry `index` aloud, replacing anything still being read.
+    fn say(&mut self, index: usize, text: &str) {
         self.hush();
-        match crate::voice::speak(text) {
-            Ok(child) => self.speaker = Some(child),
-            Err(e) => self.push(Entry::Error(format!("Speech output failed: {e:#}"))),
+        match crate::voice::speak(&speakable(text)) {
+            Ok(child) => {
+                self.speaker = Some(child);
+                self.speaking = Some(index);
+            }
+            Err(e) => self.show_error(format!("Speech output failed: {e:#}")),
         }
     }
 
@@ -609,27 +888,94 @@ impl App {
             let _ = c.kill();
             let _ = c.wait();
         }
+        self.speaking = None;
     }
 
-    fn finish_run(&mut self) {
-        self.run = None;
+    /// Notice when reading aloud has finished by itself.
+    fn poll_speech(&mut self) {
+        let Some(c) = self.speaker.as_mut() else { return };
+        match c.try_wait() {
+            Ok(None) => self.ctx.request_repaint_after(Duration::from_millis(300)),
+            _ => {
+                self.speaker = None;
+                self.speaking = None;
+            }
+        }
+    }
+
+    fn on_answer_action(&mut self, action: timeline::Action) {
+        let text = |log: &[Entry], i: usize| match log.get(i) {
+            Some(Entry::Result { text, .. }) => Some(text.clone()),
+            _ => None,
+        };
+        match action {
+            timeline::Action::Copy(i) => {
+                if let Some(t) = text(&self.log, i) {
+                    self.ctx.copy_text(t);
+                    self.view.copied(i);
+                }
+            }
+            timeline::Action::Speak(i) => {
+                if let Some(t) = text(&self.log, i) {
+                    self.say(i, &t);
+                }
+            }
+            timeline::Action::StopSpeaking => self.hush(),
+        }
+    }
+
+    /// The turn is over; claude (if still up) waits for the next prompt.
+    fn end_turn(&mut self) {
         self.run_took = self.run_started.map(|t| t.elapsed());
         self.mode = Mode::Done;
+        self.idle_since = Some(Instant::now());
+    }
+
+    /// Stop button: ask claude to end the turn (it stays up, the
+    /// conversation goes on, and apps it opened stay). If it doesn't within
+    /// `STOP_GRACE`, or can't be asked, it is killed.
+    fn stop(&mut self) {
+        self.hush();
+        self.approvals.deny_all(Instant::now());
+        if self.stopping.is_some() {
+            return;
+        }
+        match self.run.as_ref().map(|h| h.interrupt()) {
+            Some(Ok(())) => {
+                self.stopping = Some(Instant::now());
+                self.push(Entry::Info("Stopping…".into()));
+            }
+            _ => self.kill_run(),
+        }
     }
 
     /// Kill the running claude and its whole process tree; doesn't wait for `Exited`.
-    fn stop(&mut self) {
+    fn kill_run(&mut self) {
         self.hush();
+        self.approvals.deny_all(Instant::now());
+        self.stopping = None;
         if let Some(h) = self.run.take() {
             h.kill();
         }
+        self.stopped_entry();
+        self.end_turn();
+    }
+
+    /// "Stopped" in the log, in place of a "Stopping…" left by `stop`.
+    fn stopped_entry(&mut self) {
+        // Text may have streamed in after it, so look back a little.
+        let tail = self.log.len().saturating_sub(50);
+        if let Some(i) = self.log[tail..].iter().rposition(|e| matches!(e, Entry::Info(t) if t == "Stopping…")) {
+            self.log.remove(tail + i);
+            self.view.reset();
+        }
         self.push(Entry::Info("Stopped".into()));
-        self.finish_run();
     }
 
     fn new_session(&mut self) {
+        self.hush();
         self.state.session_id = None;
-        self.log.clear();
+        self.clear_log();
         self.run_took = None;
         self.show_settings = false;
         self.mode = Mode::Idle;
@@ -686,9 +1032,23 @@ impl App {
                 events.push(ev);
             }
         }
+        let mut running = self.mode == Mode::Running;
         for ev in events {
+            if !running {
+                // An idle claude has nothing to report; if it ended, it is gone
+                // and the next prompt starts a new one.
+                if let RunEvent::Exited(_) = ev {
+                    self.warm_failed = Some(self.run_key.clone());
+                    self.run = None;
+                    self.idle_since = None;
+                }
+                continue;
+            }
             match ev {
                 RunEvent::Line(info) => {
+                    if let Some(sid) = &info.session_id {
+                        self.run_session = Some(sid.clone());
+                    }
                     if let Some(sid) = info.session_id
                         && (!self.run_remembered || self.state.session_id.as_deref() != Some(&sid))
                     {
@@ -704,8 +1064,10 @@ impl App {
                         match item {
                             claude::Item::Screenshot(png) => self.push_screenshot(&png),
                             claude::Item::Result { text, meta, is_error } => {
-                                if self.config.ui.speak_results && !is_error {
-                                    self.say(&text);
+                                // An interrupted turn ends with an error result: that was the user.
+                                if self.stopping.take().is_some() && is_error {
+                                    self.stopped_entry();
+                                    continue;
                                 }
                                 // The result repeats the last assistant text; show it once.
                                 if let Some(Entry::Text(t)) = self.log.last()
@@ -716,13 +1078,23 @@ impl App {
                                 let problem = is_error
                                     .then(|| claude::diagnose(&text, crate::config::now_secs()))
                                     .flatten();
+                                let speak = (self.config.ui.speak_results && !is_error).then(|| text.clone());
                                 self.push(Entry::from(claude::Item::Result { text, meta, is_error }));
+                                if let Some(t) = speak {
+                                    self.say(self.log.len() - 1, &t);
+                                }
                                 if let Some(p) = problem {
                                     self.push(Entry::Notice(p.message()));
                                 }
                             }
                             other => self.push(Entry::from(other)),
                         }
+                    }
+                    if info.is_result {
+                        self.warm_failed = None;
+                        self.end_turn();
+                        // What comes after the result belongs to no turn.
+                        running = false;
                     }
                 }
                 RunEvent::Stderr(s) => {
@@ -752,7 +1124,9 @@ impl App {
                         }
                         self.push(Entry::Notice("The previous session could not be found, so a new one was started. Please send your message again.".into()));
                     }
-                    self.finish_run();
+                    self.run = None;
+                    self.end_turn();
+                    self.idle_since = None;
                 }
             }
         }
@@ -956,6 +1330,10 @@ impl App {
         let current = self.state.session_id.clone();
         let sessions = self.state.sessions.clone();
         let mut action = None;
+        #[cfg(feature = "shot")]
+        if crate::shot::is(self, "sessions") {
+            egui::Popup::open_id(&self.ctx, egui::Popup::default_response_id(anchor));
+        }
         egui::Popup::menu(anchor).width(300.0).show(|ui| {
             ui.set_min_width(280.0);
             if running {
@@ -970,21 +1348,39 @@ impl App {
                 return;
             }
             ui.separator();
-            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+            // Tall enough for up to ten rows, then it scrolls.
+            let row_h = 24.0;
+            // At most ten rows, and never past the bottom of the window.
+            let room = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 16.0).max(row_h * 2.0);
+            let rows_h = ((sessions.len().min(10) as f32) * (row_h + ui.spacing().item_spacing.y)).min(room);
+            egui::ScrollArea::vertical().max_height(rows_h).min_scrolled_height(rows_h).show(ui, |ui| {
                 for s in &sessions {
-                    ui.horizontal(|ui| {
-                        let is_current = current.as_deref() == Some(&s.id);
-                        let title = claude::truncate_chars(&s.title, 22);
-                        let text = egui::RichText::new(title).color(if is_current { ui::pal().accent } else { ui::pal().text });
-                        if ui.add(egui::Button::new(text).frame(false)).on_hover_text(&s.cwd).clicked() {
+                    // Fixed columns: the title gets what the time and the
+                    // delete button leave, and is cut short to fit.
+                    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::hover());
+                    let right_w = 112.0;
+                    let title_rect = egui::Rect::from_min_max(row.min, egui::pos2(row.max.x - right_w - 6.0, row.max.y));
+                    let right_rect = egui::Rect::from_min_max(egui::pos2(row.max.x - right_w, row.min.y), row.max);
+                    let is_current = current.as_deref() == Some(&s.id);
+                    let color = if is_current { ui::pal().accent } else { ui::pal().text };
+                    let left = egui::UiBuilder::new().max_rect(title_rect).layout(egui::Layout::left_to_right(egui::Align::Center));
+                    ui.scope_builder(left, |ui| {
+                        let label = egui::Label::new(egui::RichText::new(s.title.trim()).color(color)).truncate().sense(egui::Sense::click());
+                        let r = ui.add(label).on_hover_text(format!("{}\n{}", s.title.trim(), s.cwd));
+                        if r.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if r.clicked() {
                             action = Some(MenuAction::SwitchSession(Some(s.id.clone())));
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(egui::RichText::new("Remove").font(ui::font(11.0)).color(ui::pal().faint)).frame(false)).clicked() {
-                                action = Some(MenuAction::ForgetSession(s.id.clone()));
-                            }
-                            ui.label(egui::RichText::new(ui::ago(now.saturating_sub(s.updated))).font(ui::font(11.0)).color(ui::pal().faint));
-                        });
+                    });
+                    let right = egui::UiBuilder::new().max_rect(right_rect).layout(egui::Layout::right_to_left(egui::Align::Center));
+                    ui.scope_builder(right, |ui| {
+                        let del = egui::Button::new(egui::RichText::new("Delete").font(ui::font(11.0)).color(ui::pal().faint)).frame(false);
+                        if ui.add(del).on_hover_text("Remove from this list").clicked() {
+                            action = Some(MenuAction::ForgetSession(s.id.clone()));
+                        }
+                        ui.label(egui::RichText::new(ui::ago(now.saturating_sub(s.updated))).font(ui::font(11.0)).color(ui::pal().faint));
                     });
                 }
             });
@@ -1120,56 +1516,55 @@ impl App {
             let r = claude::locate_claude(&d.claude_path).map_err(|e| e.to_string());
             self.draft_check = Some((d.claude_path.clone(), r));
         }
-        let wide = (ui.available_width() - 150.0).max(120.0);
+        // Second-column width: fields fit the window at any size.
+        let wide = (ui.available_width() - 118.0).max(110.0);
         let mut save = false;
-        egui::ScrollArea::vertical().max_height(SETTINGS - 92.0).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(SETTINGS - 56.0).auto_shrink([false, true]).show(ui, |ui| {
             ui.add_space(4.0);
-            egui::Grid::new("settings-grid").num_columns(2).spacing([12.0, 7.0]).show(ui, |ui| {
-                label(ui, "Claude CLI");
-                ui.horizontal(|ui| {
-                    field(ui, &mut d.claude_path, "Empty: find automatically", wide - 50.0);
-                    if small_btn(ui, "Browse…").clicked() {
-                        self.menu_action = Some(MenuAction::PickClaude);
-                    }
-                });
-                ui.end_row();
-                ui.label("");
+            // Everyday settings first; the rest is folded away below.
+            egui::Grid::new("settings-grid").num_columns(2).spacing([12.0, 8.0]).min_col_width(92.0).show(ui, |ui| {
+                label(ui, "Claude");
                 match self.draft_check.as_ref().map(|(_, r)| r) {
-                    Some(Ok(p)) => ui.add(
-                        egui::Label::new(egui::RichText::new(format!("Found: {}", p.display())).font(ui::font(11.0)).color(ui::pal().accent))
-                            .truncate(),
-                    ),
-                    Some(Err(e)) => ui.add(
-                        egui::Label::new(egui::RichText::new(e).font(ui::font(11.0)).color(ui::pal().red)).wrap(),
-                    ),
-                    None => ui.label(""),
-                };
+                    Some(Ok(p)) => {
+                        let how = if claude::is_auto_path(&d.claude_path) { "Ready (found automatically)" } else { "Ready" };
+                        ui.add(egui::Label::new(egui::RichText::new(how).font(ui::font(12.5)).color(ui::pal().green)))
+                            .on_hover_text(p.display().to_string());
+                    }
+                    Some(Err(e)) => {
+                        ui.vertical(|ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(e).font(ui::font(11.5)).color(ui::pal().red)).wrap());
+                            if small_btn(ui, "Choose claude.exe…").clicked() {
+                                self.menu_action = Some(MenuAction::PickClaude);
+                            }
+                        });
+                    }
+                    None => {
+                        ui.label("");
+                    }
+                }
                 ui.end_row();
 
                 label(ui, "Working folder");
                 ui.horizontal(|ui| {
-                    field(ui, &mut d.workdir, "Empty: home folder", wide - 50.0);
+                    field(ui, &mut d.workdir, "Your home folder", (wide - 70.0).max(60.0))
+                        .on_hover_text("Where Claude starts working. Empty means your home folder");
                     if small_btn(ui, "Browse…").clicked() {
                         self.menu_action = Some(MenuAction::PickWorkdir);
                     }
                 });
                 ui.end_row();
 
+                let key_w = wide.min(160.0);
                 label(ui, "Show/hide key");
-                ui.horizontal(|ui| {
-                    field(ui, &mut d.ui.hotkey, "Alt+Space", 110.0).on_hover_text("Show or hide the window");
-                    label(ui, "Stop key");
-                    field(ui, &mut d.ui.stop_hotkey, "Off", 100.0)
-                        .on_hover_text("Stops the running task and everything it started, even while another app has focus");
-                });
+                field(ui, &mut d.ui.hotkey, "Alt+Space", key_w).on_hover_text("Show or hide this window from any app, e.g. Alt+Space or Ctrl+Shift+Space");
                 ui.end_row();
 
-                label(ui, "Model");
-                field(ui, &mut d.model, "Empty: default (e.g. opus, sonnet, haiku)", wide)
-                    .on_hover_text("You can also click the model name in the status line");
+                label(ui, "Stop key");
+                field(ui, &mut d.ui.stop_hotkey, "Off", key_w)
+                    .on_hover_text("Stops the running task and everything it started, even while another app has focus. Empty turns it off");
                 ui.end_row();
 
-                label(ui, "Theme");
+                label(ui, "Look");
                 ui.horizontal(|ui| {
                     let light = self.config.ui.theme == "light";
                     if ui.selectable_label(!light, "Dark").clicked() && light {
@@ -1178,48 +1573,84 @@ impl App {
                     if ui.selectable_label(light, "Light").clicked() && !light {
                         self.menu_action = Some(MenuAction::SetTheme(true));
                     }
-                });
-                ui.end_row();
-
-                label(ui, "Opacity");
-                ui.horizontal(|ui| {
-                    ui.add(egui::Slider::new(&mut d.ui.opacity, 0.6..=1.0).show_value(false));
+                    ui.add_space(6.0);
+                    ui.spacing_mut().slider_width = (ui.available_width() - 44.0).clamp(40.0, 140.0);
+                    ui.add(egui::Slider::new(&mut d.ui.opacity, 0.6..=1.0).show_value(false)).on_hover_text("Opacity");
                     ui.label(egui::RichText::new(format!("{:.0}%", d.ui.opacity * 100.0)).font(ui::font(11.5)).color(ui::pal().faint));
                 });
                 ui.end_row();
 
-                label(ui, "Voice command");
-                field(ui, &mut d.stt.whisper_cmd, "e.g. C:/whisper/whisper-cli.exe -m {model} -f {wav} -nt", wide)
-                    .on_hover_text("A local speech-to-text command such as whisper.cpp. {model} and {wav} are filled in. Empty turns voice input off");
-                ui.end_row();
-
-                label(ui, "Read aloud");
+                label(ui, "Answers");
                 ui.checkbox(&mut d.ui.speak_results, "Read finished answers aloud");
                 ui.end_row();
-
-                label(ui, "Voice model");
-                ui.horizontal(|ui| {
-                    field(ui, &mut d.stt.model, "Model file path", wide - 110.0);
-                    ui.add(egui::DragValue::new(&mut d.stt.record_seconds).range(1..=60).suffix("s recording"));
-                });
-                ui.end_row();
-
-                label(ui, "Security rules");
-                ui.horizontal(|ui| {
-                    let s = &d.security;
-                    let color = if s.block.is_empty() && s.ask.is_empty() { ui::pal().amber } else { ui::pal().text };
-                    ui.label(
-                        egui::RichText::new(format!("Block {} · Ask first {}", s.block.len(), s.ask.len()))
-                            .font(ui::font(12.5))
-                            .color(color),
-                    )
-                    .on_hover_text("Every tool call (commands, files, screen control) is checked");
-                    if small_btn(ui, "Edit rules").on_hover_text("The [security] block/ask lists in config.toml").clicked() {
-                        self.menu_action = Some(MenuAction::OpenFile);
-                    }
-                });
-                ui.end_row();
             });
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(egui::RichText::new("More settings").font(ui::font(12.0)).color(ui::pal().dim))
+                .id_salt("more-settings")
+                .default_open(self.preview_is("settings-more"))
+                .show(ui, |ui| {
+                    egui::Grid::new("settings-more").num_columns(2).spacing([12.0, 8.0]).min_col_width(80.0).show(ui, |ui| {
+                        label(ui, "Claude CLI");
+                        ui.horizontal(|ui| {
+                            field(ui, &mut d.claude_path, "Empty: find automatically", (wide - 86.0).max(60.0))
+                                .on_hover_text("Leave empty unless claude.exe is somewhere pipclaw cannot find");
+                            if small_btn(ui, "Browse…").clicked() {
+                                self.menu_action = Some(MenuAction::PickClaude);
+                            }
+                        });
+                        ui.end_row();
+
+                        label(ui, "Model id");
+                        field(ui, &mut d.model, "Empty: default (or pick one in the status line)", wide - 18.0)
+                            .on_hover_text("Any model id Claude Code accepts. The status line offers Opus, Sonnet and Haiku");
+                        ui.end_row();
+
+                        label(ui, "Voice input");
+                        field(ui, &mut d.stt.whisper_cmd, "e.g. C:/whisper/whisper-cli.exe -m {model} -f {wav} -nt", wide - 18.0)
+                            .on_hover_text("A local speech-to-text command such as whisper.cpp. {model} and {wav} are filled in. Empty turns voice input off");
+                        ui.end_row();
+
+                        label(ui, "Voice model");
+                        ui.horizontal(|ui| {
+                            field(ui, &mut d.stt.model, "Model file path", (wide - 124.0).max(60.0));
+                            ui.add(egui::DragValue::new(&mut d.stt.record_seconds).range(1..=60).suffix("s recording"));
+                        });
+                        ui.end_row();
+
+                        label(ui, "Security rules");
+                        ui.horizontal(|ui| {
+                            let s = &d.security;
+                            let color = if s.block.is_empty() && s.ask.is_empty() { ui::pal().amber } else { ui::pal().text };
+                            ui.label(
+                                egui::RichText::new(format!("Block {} · Ask first {}", s.block.len(), s.ask.len()))
+                                    .font(ui::font(12.5))
+                                    .color(color),
+                            )
+                            .on_hover_text("Every tool call (commands, files, screen control) is checked");
+                            if small_btn(ui, "Edit rules").on_hover_text("The [security] block/ask lists in config.toml").clicked() {
+                                self.menu_action = Some(MenuAction::OpenFile);
+                            }
+                        });
+                        ui.end_row();
+
+                        label(ui, "Settings file");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let path = Config::path();
+                            let where_ = if crate::platform::is_portable() { "Portable, next to the program" } else { "Settings file" };
+                            if small_btn(ui, "Open").on_hover_text(format!("{where_}: {}", path.display())).clicked() {
+                                self.menu_action = Some(MenuAction::OpenFile);
+                            }
+                            if small_btn(ui, "Import…").clicked() {
+                                self.menu_action = Some(MenuAction::Import);
+                            }
+                            if small_btn(ui, "Export…").clicked() {
+                                self.menu_action = Some(MenuAction::Export);
+                            }
+                        });
+                        ui.end_row();
+                    });
+                });
         });
         ui.add_space(6.0);
         let dirty = d != self.config;
@@ -1231,31 +1662,17 @@ impl App {
                 d = self.config.clone();
                 self.settings_msg = None;
             }
-            if let Some((ok, msg)) = &self.settings_msg {
-                let c = if *ok { ui::pal().accent } else { ui::pal().red };
-                ui.add(egui::Label::new(egui::RichText::new(msg).font(ui::font(11.5)).color(c)).truncate());
-            }
-        });
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let path = Config::path();
-            let where_ = if crate::platform::is_portable() { "Portable, next to the program" } else { "Settings file" };
-            if small_btn(ui, "Open file").on_hover_text(format!("{where_}: {}", path.display())).clicked() {
-                self.menu_action = Some(MenuAction::OpenFile);
-            }
-            if small_btn(ui, "Import…").clicked() {
-                self.menu_action = Some(MenuAction::Import);
-            }
-            if small_btn(ui, "Export…").clicked() {
-                self.menu_action = Some(MenuAction::Export);
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if small_btn(ui, "Quit").on_hover_text("Quit pipclaw (stops a running task too)").clicked() {
+                if small_btn(ui, "Quit pipclaw").on_hover_text("Quit pipclaw (stops a running task too)").clicked() {
                     self.menu_action = Some(MenuAction::Quit);
+                }
+                if let Some((ok, msg)) = &self.settings_msg {
+                    let c = if *ok { ui::pal().accent } else { ui::pal().red };
+                    ui.add(egui::Label::new(egui::RichText::new(msg).font(ui::font(11.5)).color(c)).truncate());
                 }
             });
         });
+
         if save {
             match self.apply_config(d.clone()) {
                 Ok(()) => {
@@ -1274,8 +1691,31 @@ impl eframe::App for App {
         self.drain_events();
         self.drain_gui();
         self.poll_stt();
+        self.poll_speech();
+        self.warm_up();
+        // An interrupted turn that does not end in time is killed.
+        if let Some(t) = self.stopping {
+            if self.mode != Mode::Running {
+                self.stopping = None;
+            } else if t.elapsed() >= STOP_GRACE {
+                self.kill_run();
+            } else {
+                ui.ctx().request_repaint_after(STOP_GRACE.saturating_sub(t.elapsed()));
+            }
+        }
+        if self.mode != Mode::Running
+            && let Some(t) = self.idle_since
+        {
+            let left = KEEP_WARM.saturating_sub(t.elapsed());
+            if left.is_zero() {
+                self.let_go_claude();
+            } else {
+                ui.ctx().request_repaint_after(left + Duration::from_millis(100));
+            }
+        }
         if self.stop_req.swap(false, Ordering::SeqCst) && self.mode == Mode::Running {
-            self.stop();
+            // The emergency stop ends everything at once.
+            self.kill_run();
             self.push(Entry::Notice(format!("Stopped with the emergency stop key ({})", self.config.ui.stop_hotkey)));
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1290,9 +1730,29 @@ impl eframe::App for App {
             self.settings_msg = None;
         }
         let expanded = self.mode != Mode::Idle;
-        let h = target_height(expanded, !self.approvals.is_empty(), self.show_settings);
+        // Let the system keep a drag within what this mode allows: only the
+        // log can grow or shrink, and only so far. Correcting the size during
+        // a drag instead would make the window jump.
+        let approval = !self.approvals.is_empty();
+        let limits = if expanded && !self.show_settings {
+            (
+                target_height(true, approval, None, MIN_LOG),
+                target_height(true, approval, None, MAX_LOG_H),
+            )
+        } else {
+            let fixed = target_height(expanded, approval, self.settings_shown(), self.config.ui.log_height);
+            (fixed, fixed)
+        };
+        if limits != self.size_limits {
+            self.size_limits = limits;
+            ui.ctx().send_viewport_cmd(ViewportCommand::MinInnerSize(egui::vec2(MIN_WIDTH, limits.0)));
+            ui.ctx().send_viewport_cmd(ViewportCommand::MaxInnerSize(egui::vec2(MAX_WIDTH, limits.1)));
+        }
+        self.follow_user_resize(ui.ctx(), expanded);
+        let h = target_height(expanded, !self.approvals.is_empty(), self.settings_shown(), self.config.ui.log_height);
         if (h - self.last_height).abs() > f32::EPSILON {
             self.last_height = h;
+            self.last_resize_cmd = Instant::now();
             ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(self.config.ui.width, h)));
         }
         let frame = egui::Frame::new()
@@ -1314,18 +1774,39 @@ impl eframe::App for App {
                 }
                 self.approval_card(ui);
                 if self.show_settings {
+                    let top = ui.cursor().top();
                     self.settings_panel(ui);
+                    // The window fits the panel (folded or not) on the next frame.
+                    let used = ui.cursor().top() - top + 10.0;
+                    if (used - self.settings_h).abs() > 1.0 {
+                        self.settings_h = used;
+                        ui.ctx().request_repaint();
+                    }
                 } else if expanded {
                     self.status_row(ui);
                     ui.add_space(4.0);
-                    let running = self.mode == Mode::Running;
-                    egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        timeline::show(ui, &self.log, running, &mut self.md_cache);
-                    });
+                    let look = timeline::Look {
+                        running: self.mode == Mode::Running,
+                        speaking: self.speaking,
+                        cache: &mut self.md_cache,
+                        view: &mut self.view,
+                    };
+                    let log = &self.log;
+                    let action = egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .auto_shrink(false)
+                        .show_viewport(ui, |ui, visible| {
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            timeline::show(ui, visible, log, look)
+                        })
+                        .inner;
+                    if let Some(a) = action {
+                        self.on_answer_action(a);
+                    }
                 }
             });
         });
+        self.resize_grip(ui);
         // Dialogs block the UI thread; run them outside any layout closure.
         if let Some(action) = self.menu_action.take() {
             self.run_menu_action(action);
@@ -1356,11 +1837,16 @@ impl eframe::App for App {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.hush();
-        // Don't leave claude (or anything it started) running behind a closed window.
-        if let Some(h) = self.run.take() {
-            h.kill();
+        // Don't leave claude (or anything it started) running behind a closed
+        // window; an idle claude is let go so apps it opened on purpose stay.
+        if self.mode == Mode::Running {
+            if let Some(h) = self.run.take() {
+                h.kill();
+            }
+        } else {
+            self.let_go_claude();
         }
         if !self.tracks_position() {
             return;
@@ -1478,7 +1964,22 @@ fn install_tray(f: &KeyFlags, hotkey: &str) -> anyhow::Result<crate::tray::Tray>
 }
 
 pub fn run_gui() -> anyhow::Result<()> {
-    let config = Config::load()?;
+    let startup = Config::load_for_gui()?;
+    let config = startup.config;
+    let mut notes = Vec::new();
+    if let Some(n) = startup.notice {
+        notes.push(Entry::Notice(n));
+    }
+    if startup.first_run {
+        notes.push(Entry::Info(format!(
+            "Welcome to pipclaw. Type what you want done and press Enter. {} shows or hides this window; the gear opens the settings.",
+            config.ui.hotkey
+        )));
+        // Without Claude Code nothing works: say what to do right away.
+        if let Err(e) = check_claude(&config) {
+            notes.push(Entry::Notice(e));
+        }
+    }
     if config.migrated {
         // Persist the upgrade so the hook (which never writes) reads the same rules.
         if let Err(e) = config.save_to(&Config::path()) {
@@ -1500,10 +2001,12 @@ pub fn run_gui() -> anyhow::Result<()> {
         .with_title("pipclaw")
         .with_decorations(false)
         .with_always_on_top()
-        .with_resizable(false)
+        .with_resizable(true)
         .with_taskbar(false)
         .with_transparent(true)
-        .with_inner_size([config.ui.width, target_height(false, false, false)]);
+        .with_min_inner_size([MIN_WIDTH, BAR + 2.0 * PAD])
+        .with_max_inner_size([MAX_WIDTH, target_height(true, true, None, MAX_LOG_H).max(target_height(false, true, Some(SETTINGS), 0.0))])
+        .with_inner_size([config.ui.width.clamp(MIN_WIDTH, MAX_WIDTH), target_height(false, false, None, config.ui.log_height)]);
     if let Some([x, y]) = config.ui.position {
         vp = vp.with_position([x, y]);
     }
@@ -1516,7 +2019,7 @@ pub fn run_gui() -> anyhow::Result<()> {
     eframe::run_native(
         "pipclaw",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, config, waker, gui_rx)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, config, waker, gui_rx, notes)))),
     )
     .map_err(|e| anyhow::anyhow!("could not start the window: {e}"))
 }
@@ -1528,11 +2031,15 @@ mod tests {
     #[test]
     fn heights() {
         let bar = BAR + 2.0 * PAD;
-        assert_eq!(target_height(false, false, false), bar);
-        assert_eq!(target_height(true, false, false), bar + STATUS + LOG);
-        assert_eq!(target_height(true, true, false), bar + STATUS + LOG + APPROVAL);
-        assert_eq!(target_height(false, false, true), bar + SETTINGS);
-        assert_eq!(target_height(true, false, true), bar + SETTINGS, "settings replace the log");
+        let log = 270.0;
+        assert_eq!(target_height(false, false, None, log), bar);
+        assert_eq!(target_height(true, false, None, log), bar + STATUS + log);
+        assert_eq!(target_height(true, true, None, log), bar + STATUS + log + APPROVAL);
+        assert_eq!(target_height(false, false, Some(300.0), log), bar + 300.0, "as tall as the settings panel");
+        assert_eq!(target_height(true, false, Some(300.0), log), bar + 300.0, "settings replace the log");
+        assert_eq!(target_height(false, false, Some(9000.0), log), bar + SETTINGS, "a long panel scrolls");
+        assert_eq!(target_height(true, false, None, 5000.0), bar + STATUS + MAX_LOG_H, "kept within limits");
+        assert_eq!(target_height(true, false, None, 1.0), bar + STATUS + MIN_LOG);
     }
 
     #[test]
@@ -1546,6 +2053,30 @@ mod tests {
         assert_eq!(t.update([80.0, 60.0], t0 + Duration::from_millis(900)), Some([80.0, 60.0]));
         assert_eq!(t.update([80.0, 60.0], t0 + Duration::from_millis(2000)), None); // already saved
         assert_eq!(t.update([-32000.0, -32000.0], t0 + Duration::from_secs(5)), None); // hidden
+    }
+
+    #[test]
+    fn answers_are_read_without_markdown() {
+        let md = "## Result
+Moved **4 PDFs** into `Sorted`.
+
+| File | Size |
+|---|---|
+| a.pdf | 1KB |
+
+- See [the docs](https://x.y/z)
+```
+code
+```";
+        assert_eq!(speakable(md), "Result
+Moved 4 PDFs into Sorted.
+
+ File  Size 
+ a.pdf  1KB 
+
+See the docs
+code");
+        assert_eq!(speakable("한국어 **답변**"), "한국어 답변");
     }
 
     #[test]

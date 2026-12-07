@@ -11,7 +11,9 @@ base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 cpal = "0.18.2"
 directories = "6.0.0"
-eframe = "0.38.0"
+# OpenGL (glow) instead of the default wgpu: a transparent window that grows
+# stays correctly drawn, and the build and binary are smaller.
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "wayland", "x11", "glow"] }
 egui_commonmark = "0.27.0"
 enigo = "0.6.1"
 global-hotkey = "0.11.0"
@@ -27,7 +29,9 @@ toml = "1.2.3"
 [target."cfg(windows)".dependencies]
 # Tray icon (on Linux it needs a GTK main loop, so Linux runs without one).
 tray-icon = "0.28.0"
-windows-sys = { version = "0.101.0", features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
+# Reading app controls (buttons, fields) as text for Claude.
+uiautomation = { version = "0.25.3", default-features = false, features = ["pattern", "input"] }
+windows-sys = { version = "0.101.0", features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_HiDpi"] }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2"

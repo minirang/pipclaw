@@ -15,7 +15,9 @@ use crate::platform;
 /// Everything that goes on one claude command line.
 #[derive(Debug, Default, Clone)]
 pub struct RunArgs<'a> {
-    pub prompt: &'a str,
+    /// The task, given on the command line. `None` keeps claude running and
+    /// reads prompts from stdin (`RunHandle::send`), one turn per prompt.
+    pub prompt: Option<&'a str>,
     /// Model alias or id; empty means claude's default.
     pub model: Option<&'a str>,
     /// Session to continue.
@@ -50,6 +52,8 @@ pub fn check_extra_args(extra: &[String]) -> anyhow::Result<()> {
 
 /// `-p --output-format stream-json --verbose [options] -- <prompt>`. The prompt
 /// comes last after `--` so one starting with `-` is not parsed as an option.
+/// Without a prompt, `--input-format stream-json` makes claude wait for
+/// prompts on stdin instead.
 pub fn build_args(r: &RunArgs) -> Vec<String> {
     // `--thinking-display summarized`: without it Claude Code asks the API to
     // omit thinking text in print mode, and only empty thinking blocks arrive.
@@ -57,6 +61,9 @@ pub fn build_args(r: &RunArgs) -> Vec<String> {
         .iter()
         .map(|s| s.to_string())
         .collect();
+    if r.prompt.is_none() {
+        a.extend(["--input-format".to_string(), "stream-json".to_string()]);
+    }
     for (flag, val) in [
         ("--model", r.model.filter(|m| !m.trim().is_empty())),
         ("--resume", r.resume),
@@ -73,9 +80,21 @@ pub fn build_args(r: &RunArgs) -> Vec<String> {
         a.extend(r.mcp_configs.iter().cloned());
     }
     a.extend(r.extra.iter().cloned());
-    a.push("--".to_string());
-    a.push(r.prompt.to_string());
+    if let Some(p) = r.prompt {
+        a.push("--".to_string());
+        a.push(p.to_string());
+    }
     a
+}
+
+/// The stream-json control request that stops the current turn.
+pub fn interrupt_request() -> String {
+    serde_json::json!({"type": "control_request", "request_id": "pipclaw-stop", "request": {"subtype": "interrupt"}}).to_string()
+}
+
+/// One prompt as a stream-json input line (without the newline).
+pub fn user_message(prompt: &str) -> String {
+    serde_json::json!({"type": "user", "message": {"role": "user", "content": prompt}}).to_string()
 }
 
 /// `--settings` JSON that registers `"<exe>" --hook` as a PreToolUse hook for all tools.
@@ -112,7 +131,11 @@ fn pc_tool(tool: &str, input: &Value) -> Option<(String, String)> {
     let tool = tool.strip_prefix("mcp__pc__")?;
     let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let n = |k: &str| input.get(k).and_then(Value::as_f64).map(|v| format!("{v:.0}")).unwrap_or_else(|| "?".into());
-    let at = || if input.get("x").is_some() { format!("({}, {})", n("x"), n("y")) } else { String::new() };
+    let at = || match input.get("element").and_then(Value::as_u64) {
+        Some(e) => format!("#{e}"),
+        None if input.get("x").is_some() => format!("({}, {})", n("x"), n("y")),
+        None => String::new(),
+    };
     let (label, detail) = match tool {
         "screenshot" => ("Screenshot", String::new()),
         "click" => {
@@ -131,6 +154,12 @@ fn pc_tool(tool: &str, input: &Value) -> Option<(String, String)> {
         "scroll" => ("Scroll", format!("{} {}", n("amount"), at()).trim().to_string()),
         "type" => ("Type", truncate_chars(&s("text"), 80)),
         "key" => ("Key", s("combo")),
+        "elements" => ("Controls", [s("window"), s("filter")].into_iter().filter(|v| !v.is_empty()).collect::<Vec<_>>().join(" · ")),
+        "batch" => {
+            let steps = input.get("steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            let names: Vec<&str> = steps.iter().filter_map(|st| st.get("action").and_then(Value::as_str)).collect();
+            ("Steps", truncate_chars(&names.join(" → "), 80))
+        }
         "list_windows" => ("Windows", String::new()),
         "focus_window" => ("Focus", s("title")),
         "open" => ("Open", truncate_chars(&s("target"), 80)),
@@ -349,6 +378,8 @@ pub enum RunEvent {
 pub struct RunHandle {
     pub rx: Receiver<RunEvent>,
     child: Arc<Mutex<std::process::Child>>,
+    /// Prompt input of a claude started without a prompt.
+    stdin: Mutex<Option<std::process::ChildStdin>>,
     /// Job Object (Windows) / process group (Linux) holding claude and its tools.
     group: Option<platform::ProcGroup>,
     /// Set just before `Exited` is sent.
@@ -364,6 +395,61 @@ impl RunHandle {
         if let Ok(mut c) = self.child.lock() {
             let _ = c.kill();
         }
+    }
+
+    /// Hand claude the next prompt (claude started without one).
+    pub fn send(&self, prompt: &str) -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut guard = self.stdin.lock().map_err(|_| anyhow::anyhow!("claude's input is unavailable"))?;
+        let stdin = guard.as_mut().ok_or_else(|| anyhow::anyhow!("this claude takes no further prompts"))?;
+        writeln!(stdin, "{}", user_message(prompt))
+            .and_then(|_| stdin.flush())
+            .map_err(|e| anyhow::anyhow!("claude stopped taking prompts: {e}"))
+    }
+
+    /// Ask claude to stop the current turn. It answers with an error result
+    /// and waits for the next prompt; what it opened stays open.
+    pub fn interrupt(&self) -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut guard = self.stdin.lock().map_err(|_| anyhow::anyhow!("claude's input is unavailable"))?;
+        let stdin = guard.as_mut().ok_or_else(|| anyhow::anyhow!("this claude takes no requests"))?;
+        writeln!(stdin, "{}", interrupt_request()).and_then(|_| stdin.flush()).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Close claude's prompt input; it ends after the current turn.
+    pub fn close_input(&self) {
+        if let Ok(mut s) = self.stdin.lock() {
+            s.take();
+        }
+    }
+
+    /// Whether claude has exited.
+    pub fn exited(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+            || self.child.lock().ok().and_then(|mut c| c.try_wait().ok().flatten()).is_some()
+    }
+
+    /// Let an idle claude go: it ends on its own once its input closes, and
+    /// what it opened on purpose (an app, a document) stays open. Killed if
+    /// it has not ended after a while.
+    pub fn let_go(self) {
+        if let Some(g) = &self.group {
+            platform::group_release(g);
+        }
+        self.close_input();
+        self.finished.store(true, Ordering::SeqCst); // Drop must not kill the tree now
+        let child = self.child.clone();
+        std::thread::spawn(move || {
+            for _ in 0..100 {
+                if child.lock().ok().and_then(|mut c| c.try_wait().ok().flatten()).is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if let Ok(mut c) = child.lock() {
+                let _ = c.kill();
+            }
+        });
     }
 }
 
@@ -424,11 +510,15 @@ pub fn locate_claude(claude_path: &str) -> anyhow::Result<PathBuf> {
     }
     match on_path {
         Some(p) => check_program(claude_path, Some(p)),
-        None => anyhow::bail!(
-            "cannot find claude. Install Claude Desktop, or install Claude Code with `irm https://claude.ai/install.ps1 | iex` in PowerShell. If it is somewhere else, set the path in the settings"
-        ),
+        None => anyhow::bail!("cannot find claude. {INSTALL_HINT} If it is somewhere else, set the path in the settings"),
     }
 }
+
+/// How to get Claude Code on this system.
+#[cfg(windows)]
+const INSTALL_HINT: &str = "Install Claude Desktop, or install Claude Code with `irm https://claude.ai/install.ps1 | iex` in PowerShell.";
+#[cfg(not(windows))]
+const INSTALL_HINT: &str = "Install Claude Code with `curl -fsSL https://claude.ai/install.sh | bash` in a terminal.";
 
 /// Pick the entry with the highest dotted version ("2.1.335" > "2.1.99").
 /// Names that aren't versions are ignored.
@@ -479,13 +569,25 @@ pub fn spawn(
         anyhow::bail!("the working folder (workdir) does not exist: {}", workdir.display());
     }
     let program = locate_claude(claude_path)?;
-    let mut cmd = Command::new(&program);
+    // Without a prompt argument, prompts arrive on stdin.
+    let takes_input = args.iter().any(|a| a == "--input-format");
+    spawn_with(&program, workdir, args, takes_input, notify)
+}
+
+fn spawn_with(
+    program: &Path,
+    workdir: &Path,
+    args: Vec<String>,
+    takes_input: bool,
+    notify: impl Fn() + Send + Sync + 'static,
+) -> anyhow::Result<RunHandle> {
+    let mut cmd = Command::new(program);
     // Launched from inside another Claude Code session, the child would think
     // it is nested; it is a session of its own.
     cmd.env_remove("CLAUDECODE");
     cmd.args(&args)
         .current_dir(workdir)
-        .stdin(Stdio::null())
+        .stdin(if takes_input { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     platform::no_console(&mut cmd);
@@ -500,6 +602,7 @@ pub fn spawn(
     let group = platform::group_attach(&child)
         .map_err(|e| eprintln!("could not set up the process group: {e}"))
         .ok();
+    let stdin = Mutex::new(child.stdin.take());
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
     let child = Arc::new(Mutex::new(child));
@@ -531,7 +634,7 @@ pub fn spawn(
         notify();
     });
 
-    Ok(RunHandle { rx, child, group, finished })
+    Ok(RunHandle { rx, child, stdin, group, finished })
 }
 
 #[cfg(test)]
@@ -542,7 +645,7 @@ mod tests {
     #[test]
     fn args_new_session() {
         assert_eq!(
-            build_args(&RunArgs { prompt: "hi", ..Default::default() }),
+            build_args(&RunArgs { prompt: Some("hi"), ..Default::default() }),
             vec!["-p", "--output-format", "stream-json", "--verbose", "--thinking-display", "summarized", "--", "hi"]
         );
     }
@@ -550,7 +653,7 @@ mod tests {
     fn args_full() {
         let extra = vec!["--effort".to_string(), "high".to_string()];
         let a = build_args(&RunArgs {
-            prompt: "hi",
+            prompt: Some("hi"),
             model: Some("opus"),
             resume: Some("s1"),
             settings: Some("{}"),
@@ -567,6 +670,41 @@ mod tests {
         );
     }
     #[test]
+    fn args_without_prompt_read_prompts_from_stdin() {
+        let a = build_args(&RunArgs { prompt: None, resume: Some("s1"), ..Default::default() });
+        assert_eq!(&a[6..], &["--input-format", "stream-json", "--resume", "s1"]);
+        assert!(!a.contains(&"--".to_string()));
+        let m: Value = serde_json::from_str(&user_message("줄1\n\"따옴표\"")).unwrap();
+        assert_eq!(m["type"], "user");
+        assert_eq!(m["message"]["role"], "user");
+        assert_eq!(m["message"]["content"], "줄1\n\"따옴표\"");
+        assert!(!user_message("a\nb").contains('\n'), "one line per prompt");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn prompts_go_to_stdin_one_line_each() {
+        // findstr echoes every non-empty input line, like claude reading prompts.
+        let h = spawn_with(Path::new("findstr"), Path::new("."), vec!["/R".into(), ".".into()], true, || {}).unwrap();
+        h.send("첫 번째").unwrap();
+        h.send("second
+line").unwrap();
+        h.close_input();
+        let mut lines = 0;
+        loop {
+            match h.rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap() {
+                RunEvent::Line(_) => lines += 1,
+                RunEvent::Exited(code) => {
+                    assert_eq!(code, Some(0));
+                    break;
+                }
+                RunEvent::Stderr(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(lines, 2, "one line per prompt, newlines inside stay escaped");
+        assert!(h.exited());
+        assert!(h.send("too late").is_err());
+    }
+    #[test]
     fn extra_args_cannot_override_reserved_flags() {
         assert!(check_extra_args(&["--effort".into(), "high".into(), "--add-dir".into(), "D:/x".into()]).is_ok());
         for bad in ["--settings", "--output-format=json", "-p", "--resume", "--"] {
@@ -575,7 +713,7 @@ mod tests {
     }
     #[test]
     fn args_dash_prompt_is_last_after_separator() {
-        let a = build_args(&RunArgs { prompt: "-rf 지워줘", model: Some(" "), resume: Some("s1"), ..Default::default() });
+        let a = build_args(&RunArgs { prompt: Some("-rf 지워줘"), model: Some(" "), resume: Some("s1"), ..Default::default() });
         assert_eq!(&a[a.len() - 2..], &["--", "-rf 지워줘"]);
         assert_eq!(a.iter().filter(|x| *x == "--").count(), 1);
     }
@@ -679,6 +817,12 @@ mod tests {
         assert_eq!(l.items, vec![Item::Tool { name: "Type".into(), detail: "안녕 hello".into() }]);
         let l = parse_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__pc__screenshot","input":{}}]}}"#);
         assert_eq!(l.items, vec![Item::Tool { name: "Screenshot".into(), detail: String::new() }]);
+        let l = parse_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__pc__click","input":{"element":7}}]}}"#);
+        assert_eq!(l.items, vec![Item::Tool { name: "Click".into(), detail: "#7".into() }]);
+        let l = parse_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__pc__batch","input":{"steps":[{"action":"click","x":1,"y":2},{"action":"type","text":"a"},{"action":"key","combo":"enter"}]}}]}}"#);
+        assert_eq!(l.items, vec![Item::Tool { name: "Steps".into(), detail: "click → type → key".into() }]);
+        let l = parse_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__pc__elements","input":{"filter":"save"}}]}}"#);
+        assert_eq!(l.items, vec![Item::Tool { name: "Controls".into(), detail: "save".into() }]);
     }
     #[test]
     fn screenshot_results_become_images() {

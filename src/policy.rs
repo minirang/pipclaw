@@ -40,6 +40,29 @@ impl Policy {
     }
 
     pub fn evaluate(&self, tool_name: &str, tool_input: &Value) -> Verdict {
+        // A batch of screen steps is judged step by step as the single tools,
+        // so rules on `mcp__pc__key`/`type`/… cannot be dodged by batching.
+        if tool_name == "mcp__pc__batch" {
+            let steps = tool_input.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut verdict = self.evaluate_one(tool_name, tool_input);
+            for step in &steps {
+                let action = step.get("action").and_then(Value::as_str).unwrap_or("");
+                let tool = match action {
+                    "double_click" | "right_click" => "click",
+                    other => other,
+                };
+                let mut input = step.clone();
+                if let Some(m) = input.as_object_mut() {
+                    m.remove("action");
+                }
+                verdict = stricter(verdict, self.evaluate_one(&format!("mcp__pc__{tool}"), &input));
+            }
+            return verdict;
+        }
+        self.evaluate_one(tool_name, tool_input)
+    }
+
+    fn evaluate_one(&self, tool_name: &str, tool_input: &Value) -> Verdict {
         let text = match_text(tool_name, tool_input);
         if let Some((_, src)) = self.block.iter().find(|(re, _)| re.is_match(&text)) {
             return Verdict::Block(src.clone());
@@ -48,6 +71,15 @@ impl Policy {
             return Verdict::Ask(src.clone());
         }
         Verdict::Allow
+    }
+}
+
+/// Block beats Ask beats Allow.
+fn stricter(a: Verdict, b: Verdict) -> Verdict {
+    match (a, b) {
+        (Verdict::Block(r), _) | (_, Verdict::Block(r)) => Verdict::Block(r),
+        (Verdict::Ask(r), _) | (_, Verdict::Ask(r)) => Verdict::Ask(r),
+        _ => Verdict::Allow,
     }
 }
 
@@ -188,5 +220,10 @@ mod tests {
         // Typing a dangerous command into a window is checked like a shell command.
         assert!(matches!(v("mcp__pc__type", &json!({"text": "rm -rf /"}).to_string()), Verdict::Block(_)));
         assert!(matches!(v("mcp__pc__click", &json!({"x": 1, "y": 2}).to_string()), Verdict::Allow));
+        // Batched steps are judged like the single tools.
+        let batch = |steps: Value| v("mcp__pc__batch", &json!({"steps": steps}).to_string());
+        assert!(matches!(batch(json!([{"action": "click", "x": 1, "y": 2}, {"action": "key", "combo": "win+r"}])), Verdict::Ask(_)));
+        assert!(matches!(batch(json!([{"action": "key", "combo": "win+r"}, {"action": "type", "text": "rm -rf /"}])), Verdict::Block(_)));
+        assert!(matches!(batch(json!([{"action": "type", "text": "hello"}, {"action": "key", "combo": "enter"}])), Verdict::Allow));
     }
 }

@@ -85,6 +85,12 @@ pub fn monitors() -> anyhow::Result<Vec<super::Monitor>> {
         && out.status.success()
     {
         let mut list = super::parse_xrandr_monitors(&String::from_utf8_lossy(&out.stdout));
+        // Some setups (e.g. WSLg) mark no display as primary: take the first.
+        if !list.iter().any(|m| m.primary)
+            && let Some(m) = list.first_mut()
+        {
+            m.primary = true;
+        }
         if !list.is_empty() {
             super::sort_monitors(&mut list);
             return Ok(list);
@@ -98,15 +104,28 @@ pub fn monitors() -> anyhow::Result<Vec<super::Monitor>> {
 /// maim or ImageMagick `import` (X11). Returns (width, height, RGBA).
 fn capture_full() -> anyhow::Result<(u32, u32, Vec<u8>)> {
     let tools: [(&str, &[&str]); 3] = [("grim", &["-"]), ("maim", &[]), ("import", &["-window", "root", "png:-"])];
+    let mut failures = Vec::new();
     for (tool, args) in tools {
-        if let Ok(out) = std::process::Command::new(tool).args(args).output()
-            && out.status.success()
-            && !out.stdout.is_empty()
-        {
-            return crate::screen::decode_png(&out.stdout);
+        match std::process::Command::new(tool).args(args).output() {
+            Ok(out) if out.status.success() && !out.stdout.is_empty() => return crate::screen::decode_png(&out.stdout),
+            Ok(out) => failures.push(format!("{tool}: {}", first_line(&out.stderr))),
+            Err(_) => {} // not installed
         }
     }
-    anyhow::bail!("no screenshot tool found: install grim (Wayland), maim or ImageMagick (X11)")
+    if failures.is_empty() {
+        anyhow::bail!("no screenshot tool found: install grim (Wayland), maim or ImageMagick (X11)");
+    }
+    anyhow::bail!(
+        "the screen could not be captured ({}); the desktop may not allow screenshots (e.g. a Wayland compositor without screencopy, or WSLg)",
+        failures.join("; ")
+    )
+}
+
+/// First line of a tool's error output, for messages.
+fn first_line(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed").trim();
+    crate::claude::truncate_chars(line, 120)
 }
 
 /// Capture one display as RGBA (`m.w * m.h * 4` bytes).
@@ -120,13 +139,27 @@ pub fn move_cursor(_x: i32, _y: i32) -> anyhow::Result<()> {
     anyhow::bail!("unsupported")
 }
 
+/// pipclaw's own window is not located on Linux; change detection sees it.
+pub fn own_window_rects() -> Vec<(i32, i32, i32, i32)> {
+    Vec::new()
+}
+
+/// Not available yet (would need AT-SPI); screenshots still work.
+pub fn ui_elements(_window: Option<&str>) -> anyhow::Result<(String, Vec<super::UiElement>)> {
+    anyhow::bail!("reading app controls is not supported on Linux yet; use screenshots")
+}
+
 /// Titles of visible windows via `wmctrl -l`.
 pub fn list_windows() -> anyhow::Result<Vec<String>> {
     let out = std::process::Command::new("wmctrl")
         .arg("-l")
         .output()
         .map_err(|_| anyhow::anyhow!("listing windows needs wmctrl (X11)"))?;
-    anyhow::ensure!(out.status.success(), "wmctrl failed");
+    anyhow::ensure!(
+        out.status.success(),
+        "wmctrl could not list windows ({}); it needs an X11 window manager",
+        first_line(&out.stderr)
+    );
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| l.splitn(4, char::is_whitespace).filter(|s| !s.is_empty()).nth(3).map(|t| t.trim().to_string()))

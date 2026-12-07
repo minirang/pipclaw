@@ -21,10 +21,17 @@ use crate::platform;
 
 pub const SERVER_NAME: &str = "pc";
 
-/// `--mcp-config` JSON registering this binary's MCP server.
+/// `--mcp-config` JSON registering this binary's MCP server. `alwaysLoad`
+/// keeps the tools in Claude's prompt instead of behind tool search, which
+/// would cost a round trip before the first use of each tool.
 pub fn mcp_config_json(exe: &std::path::Path) -> String {
-    json!({"mcpServers": {SERVER_NAME: {"type": "stdio", "command": exe.display().to_string(), "args": ["--mcp"]}}})
-        .to_string()
+    json!({"mcpServers": {SERVER_NAME: {
+        "type": "stdio",
+        "command": exe.display().to_string(),
+        "args": ["--mcp"],
+        "alwaysLoad": true,
+    }}})
+    .to_string()
 }
 
 /// What the server remembers between calls of one claude session.
@@ -32,9 +39,17 @@ pub fn mcp_config_json(exe: &std::path::Path) -> String {
 pub struct State {
     /// The last screenshot, which click/move/zoom coordinates refer to.
     last: Option<Shot>,
+    /// Controls from the last `elements` call; `element: n` is entry n-1.
+    elements: Vec<platform::UiElement>,
+    /// Where the last pointer action landed (screen pixels), marked on the
+    /// screenshot that follows it.
+    pointer: Option<(i32, i32)>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { last: None });
+static STATE: Mutex<State> = Mutex::new(State { last: None, elements: Vec::new(), pointer: None });
+
+/// Most steps one `batch` call may run.
+const MAX_STEPS: usize = 8;
 
 type Handler = fn(&mut State, &Value) -> anyhow::Result<Vec<Value>>;
 
@@ -57,7 +72,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "screenshot",
-        description: "Capture a display (default: primary). Returns a PNG scaled to at most 1280x800; x/y of click, move, scroll and zoom are pixels of the latest screenshot. Take one before acting and after each action to check the result. With `if_changed`, returns only a note when nothing changed since the previous screenshot (saves tokens while waiting).",
+        description: "Capture a display (default: primary). Returns a PNG scaled to at most 1280x800; x/y of click, move, scroll and zoom are pixels of the latest screenshot. Take one before acting; click, key, scroll, open and batch already return the screen after the action, so no extra screenshot is needed then. With `if_changed`, returns only a note when nothing changed since the previous screenshot (saves tokens while waiting).",
         schema: || json!({"monitor": {"type": "integer", "default": 0}, "if_changed": {"type": "boolean", "default": false}}),
         acts: false,
         run: screenshot,
@@ -80,24 +95,37 @@ const TOOLS: &[Tool] = &[
         run: wait_for_change,
     },
     Tool {
+        name: "elements",
+        description: "List the controls of an app window as text: buttons, fields, links, list items, … with their position on the latest screenshot. Much faster and more exact than reading a screenshot; click one with `element: n`. Default window: the frontmost app. Numbers are valid until the window changes; list again after that. Windows only.",
+        schema: || json!({
+            "window": {"type": "string", "default": "", "description": "part of the window title; empty for the frontmost app"},
+            "filter": {"type": "string", "default": "", "description": "only controls whose name, value or kind contains this"},
+            "max": {"type": "integer", "default": 150},
+        }),
+        acts: false,
+        run: elements,
+    },
+    Tool {
         name: "click",
-        description: "Click at x,y of the latest screenshot.",
+        description: "Click at x,y of the latest screenshot, or on control `element` from the last elements list. Returns the screen after the click (`look: false` to skip).",
         schema: || {
-            let mut s = xy();
+            let mut s = target();
             s["button"] = json!({"type": "string", "enum": ["left", "right", "middle"], "default": "left"});
             s["double"] = json!({"type": "boolean", "default": false});
+            s["look"] = look_schema(true);
             s
         },
         acts: true,
         run: click,
     },
-    Tool { name: "move", description: "Move the mouse to x,y of the latest screenshot.", schema: xy, acts: true, run: move_to },
+    Tool { name: "move", description: "Move the mouse to x,y of the latest screenshot, or onto control `element`.", schema: target, acts: true, run: move_to },
     Tool {
         name: "scroll",
-        description: "Scroll the mouse wheel, optionally after moving to x,y.",
+        description: "Scroll the mouse wheel, optionally over x,y or control `element` first. Returns the screen afterwards (`look: false` to skip).",
         schema: || {
-            let mut s = xy();
+            let mut s = target();
             s["amount"] = json!({"type": "integer", "description": "wheel notches; positive scrolls down, negative up"});
+            s["look"] = look_schema(true);
             s
         },
         acts: true,
@@ -105,30 +133,40 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "type",
-        description: "Type text into the focused control (any language).",
-        schema: || json!({"text": {"type": "string"}}),
+        description: "Type text into the focused control (any language). Set `look: true` to get the screen afterwards.",
+        schema: || json!({"text": {"type": "string"}, "look": look_schema(false)}),
         acts: true,
         run: type_text,
     },
     Tool {
         name: "key",
-        description: "Press a key combo like ctrl+s, alt+tab, enter, win+d, f5. '+'-separated; modifiers ctrl/shift/alt/win.",
-        schema: || json!({"combo": {"type": "string"}}),
+        description: "Press a key combo like ctrl+s, alt+tab, enter, win+d, f5. '+'-separated; modifiers ctrl/shift/alt/win. Returns the screen afterwards (`look: false` to skip).",
+        schema: || json!({"combo": {"type": "string"}, "look": look_schema(true)}),
         acts: true,
         run: key,
+    },
+    Tool {
+        name: "batch",
+        description: "Run a few input steps in a row (at most 8) and get the screen once at the end. Only for steps whose outcome you are sure of, like click a field, type, press enter; use single tools when you need to see a step's result before the next. Each step is an object with `action` (click, double_click, right_click, move, scroll, type, key, wait) and that action's fields (x/y or element, text, combo, amount, ms). Coordinates refer to the screenshot taken before the batch. Stops at the first failing step.",
+        schema: || json!({
+            "steps": {"type": "array", "items": {"type": "object"}},
+            "look": look_schema(true),
+        }),
+        acts: true,
+        run: batch,
     },
     Tool { name: "list_windows", description: "Titles of visible windows, front to back.", schema: || json!({}), acts: false, run: list_windows },
     Tool {
         name: "focus_window",
-        description: "Bring the first window whose title contains `title` (case-insensitive) to the front.",
-        schema: || json!({"title": {"type": "string"}}),
+        description: "Bring the first window whose title contains `title` (case-insensitive) to the front. Returns the screen afterwards (`look: false` to skip).",
+        schema: || json!({"title": {"type": "string"}, "look": look_schema(true)}),
         acts: true,
         run: focus_window,
     },
     Tool {
         name: "open",
-        description: "Open a URL, file, folder or program (e.g. https://…, C:/Users/me/doc.txt, notepad).",
-        schema: || json!({"target": {"type": "string"}}),
+        description: "Open a URL, file, folder or program (e.g. https://…, C:/Users/me/doc.txt, notepad). Waits for it to appear and returns the screen (`look: false` to skip).",
+        schema: || json!({"target": {"type": "string"}, "look": look_schema(true)}),
         acts: true,
         run: open,
     },
@@ -158,11 +196,26 @@ const TOOLS: &[Tool] = &[
     },
 ];
 
-fn xy() -> Value {
+/// Where to act: x/y on the latest screenshot, or a control from `elements`.
+fn target() -> Value {
     json!({
         "x": {"type": "number", "description": "x in pixels of the latest screenshot"},
         "y": {"type": "number", "description": "y in pixels of the latest screenshot"},
+        "element": {"type": "integer", "description": "number from the last elements list, instead of x/y"},
     })
+}
+
+fn look_schema(default: bool) -> Value {
+    json!({"type": "boolean", "default": default, "description": "return the screen after the action"})
+}
+
+/// Inputs every call of a tool must give, where the schema's defaults don't say it.
+fn required_override(tool: &str) -> Option<Value> {
+    match tool {
+        "click" | "move" => Some(json!([])),
+        "scroll" => Some(json!(["amount"])),
+        _ => None,
+    }
 }
 
 /// Input schema with the `required` list derived from the properties that
@@ -180,9 +233,8 @@ pub fn tools() -> Vec<Value> {
         .iter()
         .map(|t| {
             let mut schema = input_schema((t.schema)());
-            // scroll's x/y are optional.
-            if t.name == "scroll" {
-                schema["required"] = json!(["amount"]);
+            if let Some(r) = required_override(t.name) {
+                schema["required"] = r;
             }
             json!({"name": t.name, "description": t.description, "inputSchema": schema})
         })
@@ -219,12 +271,58 @@ fn current_shot(state: &State) -> anyhow::Result<Shot> {
     Ok(shot)
 }
 
+/// Screen point for `element: n` or x/y of the latest screenshot.
 fn point(state: &State, args: &Value) -> anyhow::Result<(i32, i32)> {
-    Ok(current_shot(state)?.to_screen(num(args, "x")?, num(args, "y")?))
+    if let Some(n) = args.get("element").and_then(Value::as_u64) {
+        let e = n
+            .checked_sub(1)
+            .and_then(|i| state.elements.get(i as usize))
+            .ok_or_else(|| anyhow::anyhow!("there is no element {n}; call elements first (numbers start at 1)"))?;
+        return Ok(e.center());
+    }
+    let (x, y) = (num(args, "x")?, num(args, "y")?);
+    Ok(current_shot(state)?.to_screen(x, y))
 }
 
 fn optional_point(state: &State, args: &Value) -> anyhow::Result<Option<(i32, i32)>> {
-    if args.get("x").is_some() || args.get("y").is_some() { point(state, args).map(Some) } else { Ok(None) }
+    let given = ["x", "y", "element"].iter().any(|k| args.get(*k).is_some());
+    if given { point(state, args).map(Some) } else { Ok(None) }
+}
+
+/// Take a screenshot of `index` with pipclaw out of the picture.
+fn capture_hidden(index: usize, mask: &screen::Mask, marks: &[(i32, i32)]) -> anyhow::Result<(Vec<u8>, Shot)> {
+    set_gui_hidden(true);
+    let captured = screen::capture(index, mask, marks);
+    set_gui_hidden(false);
+    captured
+}
+
+/// After an action: wait until the screen has reacted and settled, then
+/// return what it shows now (instead of Claude asking for a screenshot).
+/// `first` is how long a reaction may take to start.
+fn look(state: &mut State, args: &Value, default: bool, first: Duration) -> anyhow::Result<Vec<Value>> {
+    let wanted = args.get("look").and_then(Value::as_bool).unwrap_or(default);
+    let prev = match (&state.last, wanted) {
+        (Some(p), true) => p.clone(),
+        _ => return Ok(vec![text("done")]),
+    };
+    let mask = platform::own_window_rects();
+    let changed = screen::settle(&prev.sig, first, Duration::from_millis(4000), Duration::from_millis(120), || {
+        Ok(screen::sample(prev.monitor, &mask)?.1)
+    })?;
+    if !changed {
+        return Ok(vec![text("done; the screen did not change noticeably (zoom in to check small details)")]);
+    }
+    let marks: Vec<(i32, i32)> = state.pointer.take().into_iter().collect();
+    let (png, shot) = capture_hidden(prev.monitor, &mask, &marks)?;
+    let mut note = "done; this is the screen after the action (new coordinates refer to it)".to_string();
+    if let Some(&(x, y)) = marks.first()
+        && let Some((ix, iy)) = shot.to_image(x, y)
+    {
+        note.push_str(&format!(". The red ring at ({ix}, {iy}) is where the pointer acted; if it missed the target, correct by the offset"));
+    }
+    state.last = Some(shot);
+    Ok(vec![image(png), text(note)])
 }
 
 fn set_gui_hidden(hidden: bool) {
@@ -247,10 +345,7 @@ fn screens(_: &mut State, _: &Value) -> anyhow::Result<Vec<Value>> {
 fn screenshot(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
     let index = args.get("monitor").and_then(Value::as_u64).unwrap_or(0) as usize;
     let if_changed = args.get("if_changed").and_then(Value::as_bool).unwrap_or(false);
-    set_gui_hidden(true);
-    let captured = screen::capture(index);
-    set_gui_hidden(false);
-    let (png, shot) = captured?;
+    let (png, shot) = capture_hidden(index, &platform::own_window_rects(), &[])?;
     if if_changed
         && let Some(prev) = &state.last
         && prev.monitor == shot.monitor
@@ -278,14 +373,15 @@ fn zoom(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
 fn wait_for_change(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
     let timeout = Duration::from_millis(args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(5000).min(30_000));
     let index = state.last.as_ref().map_or(0, |s| s.monitor);
+    let mask = platform::own_window_rects();
     let base = match &state.last {
         Some(s) => s.sig.clone(),
-        None => screen::sample(index)?.1,
+        None => screen::sample(index, &mask)?.1,
     };
     let start = Instant::now();
     while start.elapsed() < timeout {
         std::thread::sleep(Duration::from_millis(250));
-        let (_, sig) = screen::sample(index)?;
+        let (_, sig) = screen::sample(index, &mask)?;
         if screen::difference(&base, &sig) >= screen::CHANGE_THRESHOLD {
             return Ok(vec![text(format!("changed after {} ms; take a screenshot", start.elapsed().as_millis()))]);
         }
@@ -293,48 +389,202 @@ fn wait_for_change(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>
     Ok(vec![text(format!("no change within {} ms", timeout.as_millis()))])
 }
 
-fn click(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
-    let button = match args.get("button").and_then(Value::as_str).unwrap_or("left") {
-        "right" => PcButton::Right,
-        "middle" => PcButton::Middle,
-        _ => PcButton::Left,
+/// How long a reaction to a click or key may take to start showing.
+const REACT: Duration = Duration::from_millis(800);
+
+/// The input one step stands for (shared by the single tools and `batch`).
+fn step_input(state: &State, action: &str, args: &Value) -> anyhow::Result<Input> {
+    let button = |default: PcButton| match args.get("button").and_then(Value::as_str) {
+        Some("right") => PcButton::Right,
+        Some("middle") => PcButton::Middle,
+        Some(_) => PcButton::Left,
+        None => default,
     };
     let double = args.get("double").and_then(Value::as_bool).unwrap_or(false);
-    action::perform(Input::Click { at: Some(point(state, args)?), button, double })?;
-    Ok(vec![text("ok")])
+    Ok(match action {
+        "click" => Input::Click { at: Some(point(state, args)?), button: button(PcButton::Left), double },
+        "double_click" => Input::Click { at: Some(point(state, args)?), button: button(PcButton::Left), double: true },
+        "right_click" => Input::Click { at: Some(point(state, args)?), button: PcButton::Right, double: false },
+        "move" => {
+            let (x, y) = point(state, args)?;
+            Input::Move(x, y)
+        }
+        "scroll" => Input::Scroll {
+            at: optional_point(state, args)?,
+            amount: args.get("amount").and_then(Value::as_i64).unwrap_or(3) as i32,
+        },
+        "type" => Input::Type(string(args, "text")?.to_string()),
+        "key" => Input::Key(string(args, "combo")?.to_string()),
+        other => anyhow::bail!("unknown action '{other}'"),
+    })
+}
+
+/// Perform one step, remembering where a pointer step landed.
+fn act(state: &mut State, input: Input) -> anyhow::Result<()> {
+    let at = match &input {
+        Input::Click { at, .. } | Input::Scroll { at, .. } => *at,
+        Input::Move(x, y) => Some((*x, *y)),
+        _ => None,
+    };
+    action::perform(input)?;
+    if at.is_some() {
+        state.pointer = at;
+    }
+    Ok(())
+}
+
+fn click(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
+    let input = step_input(state, "click", args)?;
+    act(state, input)?;
+    look(state, args, true, REACT)
 }
 
 fn move_to(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
-    let (x, y) = point(state, args)?;
-    action::perform(Input::Move(x, y))?;
+    let input = step_input(state, "move", args)?;
+    act(state, input)?;
     Ok(vec![text("ok")])
 }
 
 fn scroll(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
-    let amount = args.get("amount").and_then(Value::as_i64).unwrap_or(3) as i32;
-    action::perform(Input::Scroll { at: optional_point(state, args)?, amount })?;
-    Ok(vec![text("ok")])
+    let input = step_input(state, "scroll", args)?;
+    act(state, input)?;
+    look(state, args, true, REACT)
 }
 
-fn type_text(_: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
-    action::perform(Input::Type(string(args, "text")?.to_string()))?;
-    Ok(vec![text("ok")])
+fn type_text(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
+    action::perform(step_input(state, "type", args)?)?;
+    look(state, args, false, REACT)
 }
 
-fn key(_: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
-    action::perform(Input::Key(string(args, "combo")?.to_string()))?;
-    Ok(vec![text("ok")])
+fn key(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
+    action::perform(step_input(state, "key", args)?)?;
+    look(state, args, true, REACT)
+}
+
+#[derive(Debug)]
+enum Step {
+    Input(Input),
+    Wait(Duration),
+}
+
+/// Check every step of a batch before any of them runs, so a typo in step 3
+/// doesn't leave steps 1-2 half done.
+fn plan_steps(state: &State, args: &Value) -> anyhow::Result<Vec<(String, Step)>> {
+    let steps = args.get("steps").and_then(Value::as_array).ok_or_else(|| anyhow::anyhow!("'steps' is required"))?;
+    anyhow::ensure!(!steps.is_empty(), "'steps' is empty");
+    anyhow::ensure!(steps.len() <= MAX_STEPS, "at most {MAX_STEPS} steps per batch; split it or check the screen in between");
+    steps
+        .iter()
+        .enumerate()
+        .map(|(i, step)| {
+            let action = step.get("action").and_then(Value::as_str).unwrap_or("").to_string();
+            let planned = if action == "wait" {
+                Ok(Step::Wait(Duration::from_millis(step.get("ms").and_then(Value::as_u64).unwrap_or(300).min(5_000))))
+            } else {
+                step_input(state, &action, step).map(Step::Input)
+            };
+            planned
+                .map(|s| (action.clone(), s))
+                .map_err(|e| anyhow::anyhow!("step {} ({action}) is invalid: {e:#}; nothing was done", i + 1))
+        })
+        .collect()
+}
+
+/// Run up to `MAX_STEPS` steps, then look once. Each step re-checks that no
+/// approval is pending, as the single tools do.
+fn batch(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
+    let steps = plan_steps(state, args)?;
+    for (i, (action, step)) in steps.into_iter().enumerate() {
+        let result = match step {
+            Step::Wait(d) => {
+                std::thread::sleep(d);
+                Ok(())
+            }
+            Step::Input(input) => action::os_control_allowed().and_then(|_| act(state, input)),
+        };
+        if let Err(e) = result {
+            let done = match i {
+                0 => "nothing was done".to_string(),
+                1 => "step 1 was done".to_string(),
+                _ => format!("steps 1-{i} were done"),
+            };
+            anyhow::bail!("step {} ({action}) failed: {e:#}; {done}", i + 1);
+        }
+        // Give the app a moment to take each input before the next.
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    look(state, args, true, REACT)
+}
+
+fn elements(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
+    let window = args.get("window").and_then(Value::as_str);
+    let filter = args.get("filter").and_then(Value::as_str).unwrap_or("").to_lowercase();
+    let max = args.get("max").and_then(Value::as_u64).unwrap_or(150).clamp(1, 500) as usize;
+    let (title, all) = platform::ui_elements(window)?;
+    let shot = current_shot(state).ok();
+    let list: Vec<_> = all
+        .into_iter()
+        .filter(|e| {
+            filter.is_empty() || [&e.name, &e.value, &e.role].iter().any(|s| s.to_lowercase().contains(&filter))
+        })
+        .collect();
+    let mut out = vec![format!("window: {title}")];
+    out.extend(list.iter().take(max).enumerate().map(|(i, e)| describe_element(i + 1, e, shot.as_ref())));
+    if list.len() > max {
+        out.push(format!("… {} more; pass a filter to narrow it down", list.len() - max));
+    }
+    if list.is_empty() {
+        out.push("(no matching controls; this app may draw its own UI, so use a screenshot)".into());
+    }
+    if shot.is_none() {
+        out.push("(take a screenshot to see where these are on it)".into());
+    }
+    state.elements = list.into_iter().take(max).collect();
+    Ok(vec![text(out.join("\n"))])
+}
+
+/// `[n] button "Save" at (x, y)`, with x/y on the latest screenshot.
+fn describe_element(n: usize, e: &platform::UiElement, shot: Option<&Shot>) -> String {
+    let clip = |s: &str| crate::claude::truncate_chars(&s.replace(['\n', '\r'], " "), 80);
+    let mut line = format!("[{n}] {}", e.role);
+    if !e.name.trim().is_empty() {
+        line.push_str(&format!(" \"{}\"", clip(&e.name)));
+    }
+    if !e.value.trim().is_empty() && e.value != e.name {
+        line.push_str(&format!(" = \"{}\"", clip(&e.value)));
+    }
+    if !e.enabled {
+        line.push_str(" (disabled)");
+    }
+    let (cx, cy) = e.center();
+    match shot.and_then(|s| s.to_image(cx, cy)) {
+        Some((x, y)) => line.push_str(&format!(" at ({x}, {y})")),
+        None if shot.is_some() => line.push_str(" (not on the latest screenshot)"),
+        None => {}
+    }
+    line
 }
 
 fn list_windows(_: &mut State, _: &Value) -> anyhow::Result<Vec<Value>> {
     Ok(vec![text(platform::list_windows()?.join("\n"))])
 }
 
-fn focus_window(_: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
-    Ok(vec![text(format!("focused: {}", platform::focus_window(string(args, "title")?)?))])
+fn focus_window(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
+    let title = platform::focus_window(string(args, "title")?)?;
+    let mut out = vec![text(format!("focused: {title}"))];
+    out.extend(look(state, args, true, Duration::from_millis(500))?.into_iter().filter(|v| v["type"] == "image"));
+    Ok(out)
 }
 
-fn open(_: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
+fn open(state: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
+    open_target(args)?;
+    // Apps take a while to appear; a URL reuses the browser and is quicker.
+    let mut out = vec![text("opened")];
+    out.extend(look(state, args, true, Duration::from_millis(3000))?.into_iter().filter(|v| v["type"] == "image"));
+    Ok(out)
+}
+
+fn open_target(args: &Value) -> anyhow::Result<()> {
     let t = string(args, "target")?.trim();
     anyhow::ensure!(!t.is_empty(), "'target' is required");
     if t.contains("://") || std::path::Path::new(t).exists() {
@@ -343,7 +593,7 @@ fn open(_: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
         let prog = platform::resolve_program(t).ok_or_else(|| anyhow::anyhow!("cannot find '{t}'"))?;
         std::process::Command::new(prog).spawn()?;
     }
-    Ok(vec![text("opened")])
+    Ok(())
 }
 
 fn speak(_: &mut State, args: &Value) -> anyhow::Result<Vec<Value>> {
@@ -457,7 +707,7 @@ mod tests {
         assert!(handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let r = handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
         let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        for n in ["screens", "screenshot", "zoom", "wait_for_change", "click", "type", "key", "scroll", "list_windows", "focus_window", "open", "speak", "listen", "wait"] {
+        for n in ["screens", "screenshot", "zoom", "wait_for_change", "elements", "click", "type", "key", "scroll", "batch", "list_windows", "focus_window", "open", "speak", "listen", "wait"] {
             assert!(names.contains(&n), "{n}");
         }
     }
@@ -466,10 +716,88 @@ mod tests {
     fn schemas_require_only_inputs_without_defaults() {
         let tools = tools();
         let get = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap()["inputSchema"]["required"].clone();
-        assert_eq!(get("click"), json!(["x", "y"]));
+        assert_eq!(get("click"), json!([]), "x/y or element");
         assert_eq!(get("screenshot"), json!([]));
         assert_eq!(get("scroll"), json!(["amount"]));
         assert_eq!(get("zoom"), json!(["height", "width", "x", "y"]));
+        assert_eq!(get("batch"), json!(["steps"]));
+        assert_eq!(get("elements"), json!([]));
+        assert_eq!(get("type"), json!(["text"]));
+    }
+
+    fn element(name: &str, x: i32) -> platform::UiElement {
+        platform::UiElement { role: "button".into(), name: name.into(), value: String::new(), x, y: 100, w: 40, h: 20, enabled: true }
+    }
+
+    fn state_on(area: platform::Monitor) -> State {
+        State {
+            last: Some(Shot { monitor: 0, area, image: screen::fit(area.w, area.h), sig: Vec::new() }),
+            elements: vec![element("Save", 200), element("Cancel", 300)],
+            pointer: None,
+        }
+    }
+
+    /// A sample screenshot; elements and argument checks don't look at the
+    /// real display.
+    fn state_with_shot() -> State {
+        state_on(platform::Monitor { x: 0, y: 0, w: 1920, h: 1080, primary: true })
+    }
+
+    #[test]
+    fn elements_click_at_their_center() {
+        let s = state_with_shot();
+        assert_eq!(point(&s, &json!({"element": 2})).unwrap(), (320, 110));
+        assert!(point(&s, &json!({"element": 0})).unwrap_err().to_string().contains("no element 0"));
+        assert!(point(&s, &json!({"element": 3})).is_err());
+        // x/y map through the screenshot, checked against the real display
+        // (only where one can be captured: not on a headless machine).
+        if let Ok((m, _)) = screen::monitor(0) {
+            let s = state_on(m);
+            let shot = s.last.clone().unwrap();
+            assert_eq!(point(&s, &json!({"x": 10, "y": 20})).unwrap(), shot.to_screen(10.0, 20.0));
+        }
+    }
+
+    #[test]
+    fn elements_are_described_with_screenshot_position() {
+        let s = state_on(platform::Monitor { x: 0, y: 0, w: 2560, h: 1600, primary: true });
+        let mut e = element("Save\nall", 200);
+        e.value = "x".into();
+        e.enabled = false;
+        assert_eq!(describe_element(1, &e, s.last.as_ref()), r#"[1] button "Save all" = "x" (disabled) at (110, 55)"#);
+        let off = element("Far", 9000);
+        assert_eq!(describe_element(2, &off, s.last.as_ref()), r#"[2] button "Far" (not on the latest screenshot)"#);
+        assert_eq!(describe_element(3, &off, None), r#"[3] button "Far""#);
+    }
+
+    #[test]
+    fn batch_checks_every_step_before_running_any() {
+        let s = state_with_shot();
+        let plan = |steps: Value| plan_steps(&s, &json!({"steps": steps}));
+        let ok = plan(json!([
+            {"action": "click", "element": 1},
+            {"action": "type", "text": "hello"},
+            {"action": "wait", "ms": 99999},
+            {"action": "key", "combo": "enter"},
+        ]))
+        .unwrap();
+        assert_eq!(ok.len(), 4);
+        assert!(matches!(ok[2].1, Step::Wait(d) if d == Duration::from_secs(5)), "wait is capped");
+        let err = plan(json!([{"action": "type", "text": "a"}, {"action": "fly"}])).unwrap_err().to_string();
+        assert_eq!(err, "step 2 (fly) is invalid: unknown action 'fly'; nothing was done");
+        let err = plan(json!([{"action": "click"}])).unwrap_err().to_string();
+        assert!(err.contains("step 1 (click)") && err.contains("'x' is required"), "{err}");
+        assert!(plan(json!([])).is_err());
+        let many: Vec<Value> = (0..9).map(|_| json!({"action": "wait"})).collect();
+        assert!(plan(json!(many)).unwrap_err().to_string().contains("at most 8"));
+    }
+
+    #[test]
+    fn look_without_a_screenshot_just_says_done() {
+        let mut s = State::default();
+        assert_eq!(look(&mut s, &json!({}), true, Duration::ZERO).unwrap(), vec![text("done")]);
+        let mut s = state_with_shot();
+        assert_eq!(look(&mut s, &json!({"look": false}), true, Duration::ZERO).unwrap(), vec![text("done")]);
     }
 
     #[test]
@@ -516,5 +844,6 @@ mod tests {
         let v: Value = serde_json::from_str(&mcp_config_json(std::path::Path::new("C:\\작업 폴더\\a.exe"))).unwrap();
         assert_eq!(v["mcpServers"]["pc"]["command"], "C:\\작업 폴더\\a.exe");
         assert_eq!(v["mcpServers"]["pc"]["args"][0], "--mcp");
+        assert_eq!(v["mcpServers"]["pc"]["alwaysLoad"], true);
     }
 }

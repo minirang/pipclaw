@@ -43,6 +43,36 @@ impl Shot {
         let sy = (y * a.h as f64 / ih as f64).round().clamp(0.0, (a.h - 1) as f64);
         (a.x + sx as i32, a.y + sy as i32)
     }
+
+    /// Where a virtual-screen point appears on this screenshot, if it is on it.
+    pub fn to_image(&self, x: i32, y: i32) -> Option<(u32, u32)> {
+        let a = &self.area;
+        let (dx, dy) = (x - a.x, y - a.y);
+        if dx < 0 || dy < 0 || dx >= a.w as i32 || dy >= a.h as i32 {
+            return None;
+        }
+        let (iw, ih) = self.image;
+        Some(((dx as u64 * iw as u64 / a.w as u64) as u32, (dy as u64 * ih as u64 / a.h as u64) as u32))
+    }
+}
+
+/// Screen rectangles (x, y, w, h) left out of change detection: pipclaw's
+/// own window, whose log updates while Claude works.
+pub type Mask = [(i32, i32, i32, i32)];
+
+/// Black out the parts of `area`'s frame covered by `mask`.
+pub fn apply_mask(rgba: &mut [u8], area: &Monitor, mask: &Mask) {
+    for &(x, y, w, h) in mask {
+        let x0 = (x - area.x).clamp(0, area.w as i32) as usize;
+        let y0 = (y - area.y).clamp(0, area.h as i32) as usize;
+        let x1 = (x + w - area.x).clamp(0, area.w as i32) as usize;
+        let y1 = (y + h - area.y).clamp(0, area.h as i32) as usize;
+        for row in y0..y1 {
+            let start = (row * area.w as usize + x0) * 4;
+            let end = (row * area.w as usize + x1) * 4;
+            rgba[start..end].fill(0);
+        }
+    }
 }
 
 /// Box-filter downscale of an RGBA buffer.
@@ -98,6 +128,33 @@ pub fn difference(a: &[u8], b: &[u8]) -> f64 {
 /// clock ticks stay below it).
 pub const CHANGE_THRESHOLD: f64 = 0.8;
 
+/// After an action: poll frames until the screen changes and then holds
+/// still, so the picture shows the result rather than a half-drawn frame.
+/// Gives up waiting for a change after `first` and for calm after `limit`.
+/// Returns whether anything changed.
+pub fn settle(
+    base: &[u8],
+    first: std::time::Duration,
+    limit: std::time::Duration,
+    step: std::time::Duration,
+    mut sample: impl FnMut() -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<bool> {
+    let start = std::time::Instant::now();
+    let mut prev = base.to_vec();
+    let mut changed = false;
+    loop {
+        std::thread::sleep(step);
+        let now = sample()?;
+        let moving = difference(&prev, &now) >= CHANGE_THRESHOLD;
+        changed |= difference(base, &now) >= CHANGE_THRESHOLD;
+        let waited = start.elapsed();
+        if (changed && !moving) || (!changed && waited >= first) || waited >= limit {
+            return Ok(changed);
+        }
+        prev = now;
+    }
+}
+
 /// Whether a frame is (almost) uniformly black: the display is off, or a
 /// secure desktop blocked the capture.
 pub fn looks_blank(sig: &[u8]) -> bool {
@@ -143,20 +200,52 @@ pub fn monitor(index: usize) -> anyhow::Result<(Monitor, Vec<Monitor>)> {
     Ok((m, list))
 }
 
-/// Capture display `index`, fitted for Claude: (png, shot).
-pub fn capture(index: usize) -> anyhow::Result<(Vec<u8>, Shot)> {
+/// Capture display `index`, fitted for Claude: (png, shot). The signature
+/// leaves out `mask` so it compares with `sample`s taken with the same mask.
+/// Each of `marks` (virtual-screen points, e.g. where a click landed) is
+/// drawn as a ring, so Claude sees exactly where it acted.
+pub fn capture(index: usize, mask: &Mask, marks: &[(i32, i32)]) -> anyhow::Result<(Vec<u8>, Shot)> {
     let (m, _) = monitor(index)?;
-    let rgba = crate::platform::capture(&m)?;
+    let mut rgba = crate::platform::capture(&m)?;
     let (iw, ih) = fit(m.w, m.h);
-    let small = downscale(&rgba, m.w, m.h, iw, ih);
+    let mut small = downscale(&rgba, m.w, m.h, iw, ih);
+    apply_mask(&mut rgba, &m, mask);
     let shot = Shot { monitor: index, area: m, image: (iw, ih), sig: signature(&rgba, m.w, m.h) };
+    for &(x, y) in marks {
+        if let Some((cx, cy)) = shot.to_image(x, y) {
+            draw_mark(&mut small, iw, ih, cx as i32, cy as i32);
+        }
+    }
     Ok((png_bytes(&small, iw, ih)?, shot))
 }
 
+/// A red ring with a dot in the middle at (cx, cy), outlined in white so it
+/// shows on any background.
+pub fn draw_mark(rgba: &mut [u8], w: u32, h: u32, cx: i32, cy: i32) {
+    const R: f32 = 9.0;
+    let span = R as i32 + 3;
+    for y in (cy - span).max(0)..=(cy + span).min(h as i32 - 1) {
+        for x in (cx - span).max(0)..=(cx + span).min(w as i32 - 1) {
+            let d = (((x - cx).pow(2) + (y - cy).pow(2)) as f32).sqrt();
+            let color = if (d - R).abs() <= 1.2 || d <= 1.6 {
+                [235, 40, 40]
+            } else if (d - R).abs() <= 2.4 || d <= 2.8 {
+                [255, 255, 255]
+            } else {
+                continue;
+            };
+            let i = ((y as u32 * w + x as u32) * 4) as usize;
+            rgba[i..i + 3].copy_from_slice(&color);
+            rgba[i + 3] = 255;
+        }
+    }
+}
+
 /// Capture only the signature of display `index` (for waiting on changes).
-pub fn sample(index: usize) -> anyhow::Result<(Monitor, Vec<u8>)> {
+pub fn sample(index: usize, mask: &Mask) -> anyhow::Result<(Monitor, Vec<u8>)> {
     let (m, _) = monitor(index)?;
-    let rgba = crate::platform::capture(&m)?;
+    let mut rgba = crate::platform::capture(&m)?;
+    apply_mask(&mut rgba, &m, mask);
     Ok((m, signature(&rgba, m.w, m.h)))
 }
 
@@ -201,6 +290,35 @@ mod tests {
     }
 
     #[test]
+    fn screen_points_map_onto_the_image() {
+        let left = shot(Monitor { x: -1920, y: 0, w: 1920, h: 1080, primary: false });
+        assert_eq!(left.to_image(-1920, 0), Some((0, 0)));
+        assert_eq!(left.to_image(-960, 540), Some((640, 360)));
+        assert_eq!(left.to_image(0, 10), None, "right of the display");
+        assert_eq!(left.to_image(-5, 1080), None, "below the display");
+        // Round trip stays within a pixel.
+        let (ix, iy) = left.to_image(-1000, 700).unwrap();
+        let (sx, sy) = left.to_screen(ix as f64, iy as f64);
+        assert!((sx + 1000).abs() <= 2 && (sy - 700).abs() <= 2);
+    }
+
+    #[test]
+    fn mask_blacks_out_only_the_covered_part() {
+        let area = Monitor { x: 100, y: 0, w: 4, h: 2, primary: false };
+        let mut px = vec![255u8; 4 * 2 * 4];
+        // Covers columns 2..=3 of row 0 and pokes off the right edge.
+        apply_mask(&mut px, &area, &[(102, -5, 50, 6)]);
+        let row0: Vec<u8> = px[..16].chunks(4).map(|p| p[0]).collect();
+        let row1: Vec<u8> = px[16..].chunks(4).map(|p| p[0]).collect();
+        assert_eq!(row0, vec![255, 255, 0, 0]);
+        assert_eq!(row1, vec![255, 255, 255, 255]);
+        // A rectangle elsewhere changes nothing.
+        let before = px.clone();
+        apply_mask(&mut px, &area, &[(0, 0, 50, 50)]);
+        assert_eq!(px, before);
+    }
+
+    #[test]
     fn downscale_averages_blocks() {
         let px = [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255];
         assert_eq!(downscale(&px, 2, 2, 1, 1), vec![127, 127, 127, 255]);
@@ -223,6 +341,48 @@ mod tests {
         assert_eq!(difference(&a, &a[..10]), 255.0);
         assert!(looks_blank(&signature(&gray(0), 128, 72)));
         assert!(!looks_blank(&a));
+    }
+
+    #[test]
+    fn settle_waits_for_change_then_calm() {
+        use std::time::Duration;
+        let z = Duration::ZERO;
+        let long = Duration::from_secs(60);
+        let frame = |v: u8| vec![v; 16];
+        // Unchanged screen: stops once `first` has passed.
+        assert!(!settle(&frame(10), z, long, z, || Ok(frame(10))).unwrap());
+        // Changes, keeps moving for a while, then holds still.
+        let mut seq = vec![frame(10), frame(50), frame(90), frame(130), frame(130)].into_iter();
+        let mut calls = 0;
+        let changed = settle(&frame(10), long, long, z, || {
+            calls += 1;
+            Ok(seq.next().unwrap())
+        })
+        .unwrap();
+        assert!(changed);
+        assert_eq!(calls, 5, "returns on the first calm frame after the change");
+        // Never calms down: `limit` ends it.
+        let mut v = 0u8;
+        assert!(settle(&frame(0), long, Duration::from_millis(30), Duration::from_millis(5), || {
+            v = v.wrapping_add(40);
+            Ok(frame(v))
+        })
+        .unwrap());
+    }
+
+    #[test]
+    fn marks_are_drawn_where_asked_and_clipped_at_edges() {
+        let (w, h) = (40u32, 30u32);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        draw_mark(&mut px, w, h, 20, 15);
+        let at = |x: u32, y: u32| px[((y * w + x) * 4) as usize];
+        assert_eq!(at(20, 15), 235, "dot in the middle");
+        assert_eq!(at(29, 15), 235, "ring at the radius");
+        assert_eq!(at(24, 15), 0, "inside the ring stays clear");
+        assert_eq!(at(0, 0), 0, "far away untouched");
+        // At a corner: no panic, only the visible part drawn.
+        draw_mark(&mut px, w, h, 0, 0);
+        draw_mark(&mut px, w, h, 39, 29);
     }
 
     #[test]

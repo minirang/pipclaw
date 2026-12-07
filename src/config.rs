@@ -33,6 +33,8 @@ pub struct UiConfig {
     /// Stops the running task from anywhere; empty disables it.
     pub stop_hotkey: String,
     pub width: f32,
+    /// Height of the conversation area below the bar (drag the corner grip).
+    pub log_height: f32,
     pub opacity: f32,
     /// Read Claude's final answer aloud.
     pub speak_results: bool,
@@ -81,7 +83,7 @@ impl Default for Config {
 
 impl Default for UiConfig {
     fn default() -> Self {
-        Self { hotkey: "Alt+Space".into(), stop_hotkey: "Ctrl+Alt+Q".into(), width: DEFAULT_WIDTH, opacity: 0.95, speak_results: false, theme: "dark".into(), position: None }
+        Self { hotkey: "Alt+Space".into(), stop_hotkey: "Ctrl+Alt+Q".into(), width: DEFAULT_WIDTH, log_height: DEFAULT_LOG_HEIGHT, opacity: 0.95, speak_results: false, theme: "dark".into(), position: None }
     }
 }
 
@@ -98,11 +100,27 @@ impl Default for SecurityConfig {
     }
 }
 
+/// Write `text` to a sibling temp file, then rename it over `path` (creating
+/// the folder if needed), so a reader never sees half a file.
+fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("failed to create the folder {}", dir.display()))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let res = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res.with_context(|| format!("failed to write {}", path.display()))
+}
+
 /// Current version of the built-in rule set (see `SecurityConfig::rules_version`).
 pub const RULES_VERSION: u32 = 2;
 /// Default window width; version-0 files carry the old default of 380.
 pub const DEFAULT_WIDTH: f32 = 440.0;
 const OLD_DEFAULT_WIDTH: f32 = 380.0;
+/// Default height of the conversation area.
+pub const DEFAULT_LOG_HEIGHT: f32 = 270.0;
 
 // Patterns are matched case-insensitively against "<ToolName> <command/path/...>".
 // Guards against Claude's own mistakes, not deliberate obfuscation.
@@ -163,7 +181,49 @@ impl Default for SttConfig {
     }
 }
 
+/// What a first run writes: the example file, every option explained.
+const TEMPLATE: &str = include_str!("../config.example.toml");
+
+/// The example file as a real settings file: its "copy this" header
+/// replaced by one saying what the file is.
+fn first_run_text() -> String {
+    let template = TEMPLATE.replace("\r\n", "\n");
+    let body = template.split_once("\n\n").map_or(template.as_str(), |(_, rest)| rest).to_string();
+    format!("# pipclaw settings. Most of these can also be changed in the app (gear icon).\n# Anything you delete goes back to its default.\n\n{body}")
+}
+
+/// Settings for the window, and what the user should hear about them.
+pub struct Startup {
+    pub config: Config,
+    /// No settings existed: pipclaw was just set up.
+    pub first_run: bool,
+    /// The settings file was unreadable and was set aside.
+    pub notice: Option<String>,
+}
+
 impl Config {
+    /// Load for the window, never failing on a bad file: one that can't be
+    /// read is kept under another name and pipclaw starts from defaults,
+    /// so a typo in config.toml can't keep the program from starting.
+    pub fn load_for_gui() -> Result<Startup> {
+        let path = Self::path();
+        let first_run = !path.exists();
+        match Self::load() {
+            Ok(config) => Ok(Startup { config, first_run, notice: None }),
+            Err(e) if path.is_file() => {
+                let backup = path.with_file_name(format!("config.unreadable-{}.toml", now_secs()));
+                std::fs::rename(&path, &backup).with_context(|| format!("failed to set aside {}", path.display()))?;
+                let config = Self::load()?;
+                let notice = format!(
+                    "Your settings file could not be read ({e:#}), so pipclaw started with the default settings. The old file was kept as {}.",
+                    backup.display()
+                );
+                Ok(Startup { config, first_run: false, notice: Some(notice) })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn path() -> PathBuf {
         platform::config_dir().join("config.toml")
     }
@@ -181,9 +241,9 @@ impl Config {
                 let _ = std::fs::copy(old.join("state.toml"), platform::config_dir().join("state.toml"));
                 return Self::load_from(&path);
             }
-            let cfg = Config::default();
-            cfg.save_to(&path)?;
-            return Ok(cfg);
+            // First run: create the folder and a commented settings file.
+            write_atomic(&path, &first_run_text())?;
+            return Self::load_from(&path);
         }
         Self::load_from(&path)
     }
@@ -227,16 +287,7 @@ impl Config {
     /// Atomic: write a sibling temp file, then rename over the target, so a
     /// concurrent reader (the hook) never sees a partial file.
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir)?;
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-        let res = std::fs::write(&tmp, toml::to_string_pretty(self)?)
-            .and_then(|_| std::fs::rename(&tmp, path));
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        res.with_context(|| format!("failed to write {}", path.display()))
+        write_atomic(path, &toml::to_string_pretty(self)?)
     }
 
     /// Policy compiles, hotkey parses, opacity 0.2..=1.0, width 200..=1200.
@@ -258,6 +309,7 @@ impl Config {
         }
         anyhow::ensure!((0.2..=1.0).contains(&self.ui.opacity), "ui.opacity must be between 0.2 and 1.0");
         anyhow::ensure!((200.0..=1200.0).contains(&self.ui.width), "ui.width must be between 200 and 1200");
+        anyhow::ensure!((100.0..=1400.0).contains(&self.ui.log_height), "ui.log_height must be between 100 and 1400");
         Ok(())
     }
 
@@ -275,6 +327,18 @@ impl Config {
             return Ok(());
         }
         cfg.ui.position = Some(pos);
+        cfg.save_to(&path)
+    }
+
+    /// Write only the window size (after the user resized it).
+    pub fn save_size(width: f32, log_height: f32) -> Result<()> {
+        let path = Self::path();
+        let mut cfg = Self::load_from(&path)?;
+        if cfg.ui.width == width && cfg.ui.log_height == log_height {
+            return Ok(());
+        }
+        cfg.ui.width = width;
+        cfg.ui.log_height = log_height;
         cfg.save_to(&path)
     }
 
@@ -489,6 +553,41 @@ opacity = 0.5
         assert_eq!(Config::load_from(&p).unwrap(), c);
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, vec![std::ffi::OsString::from("config.toml")]);
+    }
+
+    #[test]
+    fn first_run_creates_folder_and_explained_settings() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("새 폴더").join("pipclaw");
+        unsafe { std::env::set_var("PIPCLAW_CONFIG_DIR", &cfg_dir) };
+        let s = Config::load_for_gui().unwrap();
+        assert!(s.first_run && s.notice.is_none());
+        let text = std::fs::read_to_string(cfg_dir.join("config.toml")).unwrap();
+        assert!(text.starts_with("# pipclaw settings."), "own header, not the example's");
+        assert!(text.contains("# Global hotkey"), "explanations kept");
+        assert_eq!(s.config.ui.hotkey, Config::default().ui.hotkey);
+        assert_eq!(s.config.security.block, SecurityConfig::default().block);
+        // Second start: not a first run any more.
+        assert!(!Config::load_for_gui().unwrap().first_run);
+        unsafe { std::env::remove_var("PIPCLAW_CONFIG_DIR") };
+    }
+
+    #[test]
+    fn unreadable_settings_are_set_aside_not_fatal() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("PIPCLAW_CONFIG_DIR", dir.path()) };
+        std::fs::write(dir.path().join("config.toml"), "[ui
+hotkey = ").unwrap();
+        let s = Config::load_for_gui().unwrap();
+        let notice = s.notice.expect("the user is told");
+        assert!(notice.contains("default settings") && notice.contains("config.unreadable-"), "{notice}");
+        assert_eq!(s.config.ui.hotkey, Config::default().ui.hotkey);
+        let kept: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(kept.iter().any(|n| n.starts_with("config.unreadable-")), "{kept:?}");
+        assert!(Config::load_from(&dir.path().join("config.toml")).is_ok(), "a fresh, readable file");
+        unsafe { std::env::remove_var("PIPCLAW_CONFIG_DIR") };
     }
 
     #[test]

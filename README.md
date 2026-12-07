@@ -15,9 +15,11 @@ pipclaw is a lightweight PIP (picture-in-picture) launcher for [Claude Code](htt
 
 | | |
 |---|---|
-| PIP window | Borderless, always on top. Show/hide hotkey, hide to tray, dark/light theme, adjustable opacity |
-| Conversations | Continue sessions, list of recent conversations, past messages, tool calls and thinking, model picker |
-| Screen control | Built-in MCP server: screenshots of any display, zoom for small text, waiting for screen changes, click, type, keys, scroll, windows, open, speak, listen |
+| PIP window | Borderless, always on top. Show/hide hotkey, hide to tray, dark/light theme, adjustable opacity, resizable from the bottom-right corner (within limits) |
+| Answers | Copy or read any answer aloud (and stop or replay it); Stop ends the current task but keeps the conversation and what Claude opened |
+| Conversations | Continue sessions, list of recent conversations, past messages, tool calls and thinking (reopening shows where you left off), model picker |
+| Screen control | Built-in MCP server: screenshots of any display, app controls read as text (Windows), zoom for small text, click, type, keys, scroll, short action batches, windows, open, speak, listen. Actions return the screen once it has settled |
+| Quick replies | claude keeps running between messages and starts while you type, so a reply does not wait for it to load |
 | Security hook | Every tool call is checked against rules. Dangerous actions are blocked, risky ones need your approval, and any failure blocks |
 | Emergency stop | `Ctrl+Alt+Q` anywhere ends Claude and everything it started |
 | Clear failures | Usage limits, sign-in problems, server overload and network errors are explained in plain words |
@@ -60,6 +62,8 @@ Settings file:
 - `%APPDATA%\pipclaw\config.toml` (default)
 - a `config.toml` next to `pipclaw.exe` is used instead, if present (portable mode)
 
+There is nothing to set up by hand: the folder and the file (with every option explained) are created on the first start. If the file can't be read, for example after a typo, pipclaw starts with the default settings and keeps the old file next to it as `config.unreadable-….toml`.
+
 Every option and the default security rules are described in [`config.example.toml`](config.example.toml). Extra Claude Code flags (`extra_args`) and extra MCP servers (`mcp_configs`) can be added there too.
 
 ### Voice input (optional)
@@ -86,6 +90,7 @@ The structure is cross-platform and the Linux parts are in place, but they are n
 
 - Screenshots via `grim` (Wayland), `maim` or ImageMagick `import` (X11); displays from `xrandr`
 - Windows via `wmctrl`; speech via `espeak-ng`
+- Reading app controls as text (`elements`) is Windows-only for now; screenshots work instead
 - No tray icon (use the hotkey); claude is stopped when pipclaw exits
 
 ## Development

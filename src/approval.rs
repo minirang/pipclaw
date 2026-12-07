@@ -99,6 +99,14 @@ impl ApprovalQueue {
         self.items.is_empty()
     }
 
+    /// Answer Block to everything waiting (the user stopped the task).
+    pub fn deny_all(&mut self, now: Instant) {
+        for (_, a) in self.items.drain(..) {
+            let _ = a.reply.send(Decision::Deny);
+        }
+        self.front_changed(now);
+    }
+
     /// Apply `decision` to item `seq` if it is still the front (and, for Allow,
     /// has been shown long enough). Returns the answered item.
     pub fn answer(&mut self, seq: u64, decision: Decision, now: Instant, synthetic: bool) -> Option<PendingApproval> {
@@ -141,7 +149,7 @@ pub struct Waker {
     pub(crate) ctx: Arc<OnceLock<egui::Context>>,
     pub(crate) visible: Arc<AtomicBool>,
     /// Where the window was before it was moved off screen for a screenshot.
-    pub(crate) parked: Arc<Mutex<Option<egui::Pos2>>>,
+    pub(crate) parked: Arc<Mutex<Parked>>,
     /// The other app's window that had focus when an approval popped up, so
     /// focus can go back to it once the user answers (0 = none).
     pub(crate) prev_foreground: Arc<AtomicIsize>,
@@ -152,9 +160,52 @@ impl Waker {
         Waker {
             ctx: Arc::new(OnceLock::new()),
             visible: Arc::new(AtomicBool::new(visible)),
-            parked: Arc::new(Mutex::new(None)),
+            parked: Arc::new(Mutex::new(Parked::default())),
             prev_foreground: Arc::new(AtomicIsize::new(0)),
         }
+    }
+}
+
+/// Off-screen bookkeeping for screenshots.
+#[derive(Debug, Default)]
+pub(crate) struct Parked {
+    /// Where to put the window back, while it is off screen.
+    pub(crate) at: Option<egui::Pos2>,
+    /// Counts parkings, so a late safety timer can't undo a newer one.
+    generation: u64,
+    /// Last on-screen position the window was put back at.
+    home: Option<egui::Pos2>,
+}
+
+/// Off-screen parking spot, far beyond any real display.
+const AWAY: f32 = -32000.0;
+/// The window comes back by itself after this, even if the "show again"
+/// message never arrives (the screen tool was killed mid-screenshot).
+const PARK_LIMIT: Duration = Duration::from_secs(4);
+
+impl Parked {
+    /// Park, given where the window is now. A position that is itself off
+    /// screen is stale (the window was put back a moment ago and the move
+    /// hasn't been reported yet), so the last known home is used instead.
+    /// Returns the new generation, or `None` if there is nowhere to return to.
+    fn park(&mut self, now: egui::Pos2) -> Option<u64> {
+        if self.at.is_some() {
+            return None;
+        }
+        let home = if now.x < AWAY / 2.0 || now.y < AWAY / 2.0 { self.home? } else { now };
+        self.at = Some(home);
+        self.generation += 1;
+        Some(self.generation)
+    }
+
+    /// Where to put the window back (if parked as `generation`, or any parking for `None`).
+    fn unpark(&mut self, generation: Option<u64>) -> Option<egui::Pos2> {
+        if generation.is_some_and(|g| g != self.generation) {
+            return None;
+        }
+        let p = self.at.take()?;
+        self.home = Some(p);
+        Some(p)
     }
 }
 
@@ -173,17 +224,32 @@ impl Waker {
         let Some(c) = self.ctx.get() else { return };
         let mut parked = self.parked.lock().unwrap_or_else(|e| e.into_inner());
         if hidden {
-            if parked.is_some() || !self.visible.load(Ordering::Relaxed) {
+            if !self.visible.load(Ordering::Relaxed) {
                 return;
             }
             let Some(r) = c.input(|i| i.viewport().outer_rect) else { return };
-            *parked = Some(r.min);
-            c.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(-32000.0, -32000.0)));
+            let Some(generation) = parked.park(r.min) else { return };
+            c.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(AWAY, AWAY)));
             c.request_repaint();
             drop(parked);
+            // Safety net: come back even if nobody says so.
+            let me = self.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(PARK_LIMIT);
+                me.unpark(Some(generation));
+            });
             // Give the compositor a moment to take the window off screen.
             std::thread::sleep(Duration::from_millis(150));
-        } else if let Some(p) = parked.take() {
+        } else {
+            drop(parked);
+            self.unpark(None);
+        }
+    }
+
+    fn unpark(&self, generation: Option<u64>) {
+        let Some(c) = self.ctx.get() else { return };
+        let p = self.parked.lock().unwrap_or_else(|e| e.into_inner()).unpark(generation);
+        if let Some(p) = p {
             c.send_viewport_cmd(ViewportCommand::OuterPosition(p));
             c.request_repaint();
         }
@@ -264,6 +330,23 @@ mod tests {
     }
     fn approval(id: u64) -> Request {
         Request::Approval { id, tool_name: "Bash".into(), summary: "rm a".into(), matched_rule: "r".into() }
+    }
+
+    #[test]
+    fn parking_never_loses_the_window() {
+        let mut p = Parked::default();
+        let home = egui::pos2(100.0, 50.0);
+        let g1 = p.park(home).unwrap();
+        assert!(p.park(home).is_none(), "already parked");
+        assert_eq!(p.unpark(None), Some(home));
+        // Hidden again before the move back was reported: the stale
+        // off-screen position must not become the place to return to.
+        let g2 = p.park(egui::pos2(AWAY, AWAY)).unwrap();
+        assert_eq!(p.unpark(Some(g1)), None, "an old safety timer does nothing");
+        assert_eq!(p.unpark(Some(g2)), Some(home));
+        assert_eq!(p.unpark(None), None, "nothing to undo");
+        // Never shown on screen yet and already off screen: don't park at all.
+        assert_eq!(Parked::default().park(egui::pos2(AWAY, AWAY)), None);
     }
 
     #[test]
