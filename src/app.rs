@@ -95,8 +95,10 @@ pub struct App {
     speaker: Option<std::process::Child>,
     last_height: f32,
     ctx: egui::Context,
-    /// Kept alive for the lifetime of the app; dropping the manager unregisters the hotkey.
-    hotkey: Option<(GlobalHotKeyManager, HotKey)>,
+    /// Kept alive for the lifetime of the app; dropping the manager unregisters the hotkeys.
+    keys: Option<GlobalHotKeyManager>,
+    /// Show/hide hotkey, if it could be registered.
+    toggle_key: Option<HotKey>,
     /// Tray icon; removed when dropped.
     #[cfg(windows)]
     _tray: Option<crate::tray::Tray>,
@@ -215,22 +217,24 @@ impl App {
             focus: focus_input.clone(),
             stop_req: stop_req.clone(),
         };
-        let (hotkey, stop_key) = if quiet {
-            (None, None)
-        } else {
-            match register_hotkey(&config.ui.hotkey) {
-                Ok((manager, toggle)) => {
-                    let stop = register_stop(&manager, &config.ui.stop_hotkey)
-                        .map_err(|e| log.push(Entry::Error(format!("Could not register the emergency stop hotkey: {e}"))))
-                        .ok()
-                        .flatten();
-                    install_handler(toggle, stop, &flags);
-                    (Some((manager, toggle)), stop)
-                }
-                Err(e) => {
-                    log.push(Entry::Error(format!("Could not register the hotkey: {e}")));
-                    (None, None)
-                }
+        // The two hotkeys are independent: one being taken must not cost the other.
+        let (keys, toggle_key, stop_key) = match (quiet, GlobalHotKeyManager::new()) {
+            (true, _) => (None, None, None),
+            (false, Err(e)) => {
+                log.push(Entry::Error(format!("Global hotkeys are unavailable: {e}")));
+                (None, None, None)
+            }
+            (false, Ok(manager)) => {
+                let toggle = register_key(&manager, &config.ui.hotkey)
+                    .map_err(|e| log.push(Entry::Error(format!("Show/hide key not set: {e}"))))
+                    .ok()
+                    .flatten();
+                let stop = register_key(&manager, &config.ui.stop_hotkey)
+                    .map_err(|e| log.push(Entry::Error(format!("Emergency stop key not set: {e}"))))
+                    .ok()
+                    .flatten();
+                install_handler(toggle, stop, &flags);
+                (Some(manager), toggle, stop)
             }
         };
         #[cfg(windows)]
@@ -281,7 +285,8 @@ impl App {
             speaker: None,
             last_height: -1.0,
             ctx: cc.egui_ctx.clone(),
-            hotkey,
+            keys,
+            toggle_key,
             stop_key,
             stop_req,
             #[cfg(windows)]
@@ -357,44 +362,47 @@ impl App {
     /// On any failure nothing changes (old hotkey stays registered, file untouched).
     fn apply_config(&mut self, new: Config) -> anyhow::Result<()> {
         new.validate()?;
-        let new_hk: HotKey = new.ui.hotkey.parse().map_err(|e| anyhow::anyhow!("{}: {e}", new.ui.hotkey))?;
-        let old = self.hotkey.as_ref().map(|(_, h)| *h);
-        let manager = match self.hotkey.take() {
-            Some((m, _)) => m,
-            None => GlobalHotKeyManager::new().map_err(|e| anyhow::anyhow!("{e}"))?,
-        };
-        if let Some(o) = old {
-            let _ = manager.unregister(o);
+        for spec in [&new.ui.hotkey, &new.ui.stop_hotkey] {
+            if !spec.trim().is_empty() {
+                spec.parse::<HotKey>().map_err(|e| anyhow::anyhow!("{spec}: {e}"))?;
+            }
         }
-        let old_stop = self.stop_key.take();
-        if let Some(s) = old_stop {
-            let _ = manager.unregister(s);
+        if self.keys.is_none() {
+            self.keys = Some(GlobalHotKeyManager::new().map_err(|e| anyhow::anyhow!("global hotkeys are unavailable: {e}"))?);
+        }
+        let manager = self.keys.as_ref().expect("set above");
+        let (old_toggle, old_stop) = (self.toggle_key.take(), self.stop_key.take());
+        for k in [old_toggle, old_stop].into_iter().flatten() {
+            let _ = manager.unregister(k);
         }
         let restore = |manager: &GlobalHotKeyManager| {
-            if let Some(s) = old_stop {
-                let _ = manager.register(s);
-            }
-            old.map(|o| manager.register(o))
+            let back = |k: Option<HotKey>| k.filter(|k| manager.register(*k).is_ok());
+            (back(old_toggle), back(old_stop))
         };
-        if let Err(e) = manager.register(new_hk) {
-            let restored = restore(&manager).is_some_and(|r| r.is_ok());
-            self.hotkey = old.filter(|_| restored).map(|o| (manager, o));
-            self.stop_key = old_stop;
-            anyhow::bail!("could not register the hotkey ({}): {e}", new.ui.hotkey);
-        }
+        // A taken show/hide key rejects the whole save, so the user notices and picks another.
+        let toggle = match register_key(manager, &new.ui.hotkey) {
+            Ok(k) => k,
+            Err(e) => {
+                (self.toggle_key, self.stop_key) = restore(manager);
+                return Err(e);
+            }
+        };
         if let Err(e) = new.save_to(&Config::path()) {
-            let _ = manager.unregister(new_hk);
-            let restored = restore(&manager).is_some_and(|r| r.is_ok());
-            self.hotkey = old.filter(|_| restored).map(|o| (manager, o));
-            self.stop_key = old_stop;
+            if let Some(k) = toggle {
+                let _ = manager.unregister(k);
+            }
+            (self.toggle_key, self.stop_key) = restore(manager);
             return Err(e);
         }
-        self.stop_key = register_stop(&manager, &new.ui.stop_hotkey)
-            .map_err(|e| self.log.push(Entry::Error(format!("Could not register the emergency stop hotkey: {e}"))))
-            .ok()
-            .flatten();
-        install_handler(new_hk, self.stop_key, &self.key_flags());
-        self.hotkey = Some((manager, new_hk));
+        let stop = match register_key(manager, &new.ui.stop_hotkey) {
+            Ok(k) => k,
+            Err(e) => {
+                self.log.push(Entry::Error(format!("Emergency stop key not set: {e}")));
+                None
+            }
+        };
+        (self.toggle_key, self.stop_key) = (toggle, stop);
+        install_handler(toggle, stop, &self.key_flags());
         self.claude_check = check_claude(&new);
         ui::set_theme(&self.ctx, new.ui.theme == "light");
         self.config = new;
@@ -1421,25 +1429,27 @@ impl App {
     }
 }
 
-fn register_hotkey(spec: &str) -> anyhow::Result<(GlobalHotKeyManager, HotKey)> {
-    let hotkey: HotKey = spec.parse().map_err(|e| anyhow::anyhow!("{spec}: {e}"))?;
-    let manager = GlobalHotKeyManager::new().map_err(|e| anyhow::anyhow!("{e}"))?;
-    manager.register(hotkey).map_err(|e| anyhow::anyhow!("{spec}: {e}"))?;
-    Ok((manager, hotkey))
-}
-
-/// Register the emergency-stop hotkey; an empty spec disables it.
-fn register_stop(manager: &GlobalHotKeyManager, spec: &str) -> anyhow::Result<Option<HotKey>> {
+/// Register a hotkey; an empty spec disables it.
+fn register_key(manager: &GlobalHotKeyManager, spec: &str) -> anyhow::Result<Option<HotKey>> {
     if spec.trim().is_empty() {
         return Ok(None);
     }
     let key: HotKey = spec.parse().map_err(|e| anyhow::anyhow!("{spec}: {e}"))?;
-    manager.register(key).map_err(|e| anyhow::anyhow!("{spec}: {e}"))?;
+    manager.register(key).map_err(|e| hotkey_error(spec, &e))?;
     Ok(Some(key))
 }
 
+fn hotkey_error(spec: &str, e: &global_hotkey::Error) -> anyhow::Error {
+    match e {
+        global_hotkey::Error::AlreadyRegistered(_) => anyhow::anyhow!(
+            "{spec} is already used by another program; choose a different key in Settings"
+        ),
+        other => anyhow::anyhow!("{spec}: {other}"),
+    }
+}
+
 /// Route `toggle` to show/hide and `stop` to the emergency stop.
-fn install_handler(toggle: HotKey, stop: Option<HotKey>, f: &KeyFlags) {
+fn install_handler(toggle: Option<HotKey>, stop: Option<HotKey>, f: &KeyFlags) {
     let f = f.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
         if ev.state != HotKeyState::Pressed {
@@ -1447,7 +1457,7 @@ fn install_handler(toggle: HotKey, stop: Option<HotKey>, f: &KeyFlags) {
         }
         if stop.is_some_and(|s| s.id() == ev.id) {
             f.request_stop();
-        } else if ev.id == toggle.id() {
+        } else if toggle.is_some_and(|t| t.id() == ev.id) {
             f.toggle();
         }
     }));
@@ -1536,6 +1546,13 @@ mod tests {
         assert_eq!(t.update([80.0, 60.0], t0 + Duration::from_millis(900)), Some([80.0, 60.0]));
         assert_eq!(t.update([80.0, 60.0], t0 + Duration::from_millis(2000)), None); // already saved
         assert_eq!(t.update([-32000.0, -32000.0], t0 + Duration::from_secs(5)), None); // hidden
+    }
+
+    #[test]
+    fn taken_hotkey_says_so_plainly() {
+        let hk: HotKey = "Ctrl+Alt+Space".parse().unwrap();
+        let msg = hotkey_error("Ctrl+Alt+Space", &global_hotkey::Error::AlreadyRegistered(hk)).to_string();
+        assert_eq!(msg, "Ctrl+Alt+Space is already used by another program; choose a different key in Settings");
     }
 
     #[test]
