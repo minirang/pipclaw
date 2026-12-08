@@ -93,6 +93,8 @@ pub enum Action {
     /// Read entry n aloud (again).
     Speak(usize),
     StopSpeaking,
+    /// Bring back older entries of the conversation.
+    ShowEarlier,
 }
 
 /// Remembers how tall each entry was, so a long conversation only draws the
@@ -105,6 +107,8 @@ pub struct View {
     hovered: Option<usize>,
     /// Answer just copied, for a short "Copied".
     copied: Option<(usize, std::time::Instant)>,
+    /// Entries just added at the front: keep the one that was first in view.
+    anchor: Option<usize>,
 }
 
 /// Entries this far outside the visible area are still drawn, so scrolling
@@ -122,6 +126,14 @@ impl View {
     pub fn drop_front(&mut self, n: usize) {
         self.heights.drain(..n.min(self.heights.len()));
         self.hovered = None;
+    }
+
+    /// `n` older entries were put in front of the log.
+    pub fn add_front(&mut self, n: usize) {
+        self.heights.splice(0..0, std::iter::repeat_n(f32::NAN, n));
+        self.hovered = None;
+        self.copied = None;
+        self.anchor = Some(n);
     }
 
     pub fn copied(&mut self, index: usize) {
@@ -142,6 +154,8 @@ pub struct Look<'a> {
     pub running: bool,
     /// Entry being read aloud.
     pub speaking: Option<usize>,
+    /// How many older entries are not in the log (offered at the top).
+    pub earlier: usize,
     pub cache: &'a mut CommonMarkCache,
     pub view: &'a mut View,
 }
@@ -150,7 +164,7 @@ pub struct Look<'a> {
 /// viewport); the last tool call spins while running. Returns what the user
 /// clicked on an answer.
 pub fn show(ui: &mut Ui, visible: egui::Rect, entries: &[Entry], look: Look) -> Option<Action> {
-    let Look { running, speaking, cache, view } = look;
+    let Look { running, speaking, earlier, cache, view } = look;
     let width = ui.available_width();
     if (width - view.width).abs() > 0.5 || view.heights.len() > entries.len() {
         view.reset();
@@ -162,9 +176,16 @@ pub fn show(ui: &mut Ui, visible: egui::Rect, entries: &[Entry], look: Look) -> 
     let last_answer = entries.iter().rposition(|e| matches!(e, Entry::Result { .. }));
     let origin = ui.cursor().top();
     let mut action = None;
+    if earlier > 0 && show_earlier_row(ui, earlier) {
+        action = Some(Action::ShowEarlier);
+    }
     let mut hovered = None;
+    let mut anchor_top = None;
     for (i, e) in entries.iter().enumerate() {
         let top = ui.cursor().top();
+        if view.anchor == Some(i) {
+            anchor_top = Some(top);
+        }
         if !view.needs_draw(i, top - origin, visible) {
             ui.add_space(view.heights[i]);
             continue;
@@ -187,6 +208,11 @@ pub fn show(ui: &mut Ui, visible: egui::Rect, entries: &[Entry], look: Look) -> 
         }
         view.heights[i] = ui.cursor().top() - top;
     }
+    // Older entries were just added above: stay where the reader was.
+    if let Some(top) = anchor_top.filter(|_| view.anchor.take().is_some()) {
+        let x = ui.max_rect().left();
+        ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(1.0, 1.0)), Some(egui::Align::TOP));
+    }
     if hovered != view.hovered {
         view.hovered = hovered;
         ui.ctx().request_repaint();
@@ -201,6 +227,27 @@ pub fn show(ui: &mut Ui, visible: egui::Rect, entries: &[Entry], look: Look) -> 
         });
     }
     action
+}
+
+/// "Show earlier" at the top of a log that doesn't hold the whole
+/// conversation; true when clicked.
+fn show_earlier_row(ui: &mut Ui, earlier: usize) -> bool {
+    let n = earlier.min(crate::history::PAGE);
+    let text = if n == earlier {
+        format!("Show {n} earlier items")
+    } else {
+        format!("Show {n} earlier items ({earlier} not shown)")
+    };
+    let r = ui
+        .vertical_centered(|ui| {
+            ui.add(egui::Label::new(RichText::new(text).font(ui::font(11.5)).color(ui::pal().accent)).sense(egui::Sense::click()))
+        })
+        .inner;
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    ui.add_space(4.0);
+    r.clicked()
 }
 
 /// The small actions under an answer.

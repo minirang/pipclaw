@@ -83,6 +83,9 @@ pub struct App {
     pub mode: Mode,
     pub input: String,
     pub log: Vec<Entry>,
+    /// Older entries of the conversation not in `log` (oldest first), shown
+    /// a page at a time with "Show earlier".
+    pub earlier: Vec<Entry>,
     /// The claude process: working on a turn while `mode` is Running, else
     /// idle and waiting for the next prompt (or warmed up ahead of it).
     pub run: Option<RunHandle>,
@@ -336,6 +339,7 @@ impl App {
             mode,
             input: String::new(),
             log,
+            earlier: Vec::new(),
             run: None,
             run_key: String::new(),
             run_session: None,
@@ -411,12 +415,13 @@ impl App {
     /// Fill the log with the current session's past messages (empty for a
     /// new conversation).
     fn load_history(&mut self) {
-        self.log.clear();
-        self.view.reset();
-        self.speaking = None;
+        self.clear_log();
         let Some(id) = self.state.session_id.clone() else { return };
         match crate::history::load(&id) {
-            Some(entries) if !entries.is_empty() => self.log = entries,
+            Some(entries) if !entries.is_empty() => {
+                // The recent part; the rest waits behind "Show earlier".
+                (self.earlier, self.log) = crate::history::split_recent(entries, crate::history::PAGE);
+            }
             _ => {
                 let title = self.state.current().map(|s| s.title.clone()).unwrap_or_default();
                 self.push(Entry::Info(format!(
@@ -432,15 +437,25 @@ impl App {
         // Long runs: the window shows the recent part; drop the oldest entries.
         if self.log.len() > MAX_LOG {
             let n = self.log.len() - MAX_LOG;
-            self.log.drain(..n);
+            self.earlier.extend(self.log.drain(..n));
             self.view.drop_front(n);
             self.speaking = self.speaking.and_then(|i| i.checked_sub(n));
         }
     }
 
+    /// Bring back up to a page of the entries before the log's first one.
+    fn show_earlier(&mut self) {
+        let n = crate::history::PAGE.min(self.earlier.len());
+        let more = self.earlier.split_off(self.earlier.len() - n);
+        self.log.splice(0..0, more);
+        self.view.add_front(n);
+        self.speaking = self.speaking.map(|i| i + n);
+    }
+
     /// Empty the log (a new conversation).
     fn clear_log(&mut self) {
         self.log.clear();
+        self.earlier.clear();
         self.view.reset();
         self.speaking = None;
     }
@@ -925,6 +940,7 @@ impl App {
                 }
             }
             timeline::Action::StopSpeaking => self.hush(),
+            timeline::Action::ShowEarlier => self.show_earlier(),
         }
     }
 
@@ -1827,6 +1843,7 @@ impl eframe::App for App {
                     let look = timeline::Look {
                         running: self.mode == Mode::Running,
                         speaking: self.speaking,
+                        earlier: self.earlier.len(),
                         cache: &mut self.md_cache,
                         view: &mut self.view,
                     };

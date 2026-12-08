@@ -9,8 +9,15 @@ use serde_json::Value;
 use crate::claude::{self, Item};
 use crate::timeline::Entry;
 
-/// At most this many entries are loaded (the most recent ones).
-const MAX_ENTRIES: usize = 300;
+/// How many entries are shown at once when a conversation is opened, and how
+/// many more each "Show earlier" brings back.
+pub const PAGE: usize = 500;
+
+/// Split off all but the last `n` entries: (earlier, recent).
+pub fn split_recent(mut entries: Vec<Entry>, n: usize) -> (Vec<Entry>, Vec<Entry>) {
+    let recent = entries.split_off(entries.len().saturating_sub(n));
+    (entries, recent)
+}
 
 /// Claude Code's config folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
 fn claude_home() -> Option<PathBuf> {
@@ -115,9 +122,6 @@ pub fn load(session_id: &str) -> Option<Vec<Entry>> {
 pub fn from_transcript(text: &str) -> Vec<Entry> {
     let mut entries: Vec<Entry> = text.lines().flat_map(parse_transcript_line).collect();
     mark_answers(&mut entries);
-    if entries.len() > MAX_ENTRIES {
-        entries.drain(..entries.len() - MAX_ENTRIES);
-    }
     entries
 }
 
@@ -152,6 +156,21 @@ mod tests {
                 Entry::Result { text: "You're welcome".into(), meta: String::new(), is_error: false },
             ]
         );
+    }
+
+    #[test]
+    fn a_long_conversation_opens_on_its_last_page() {
+        let t: String = (0..1200)
+            .map(|i| format!("{}\n", serde_json::json!({"type":"user","message":{"content":format!("prompt {i}")}})))
+            .collect();
+        let all = from_transcript(&t);
+        assert_eq!(all.len(), 1200, "everything is read; nothing dropped");
+        let (earlier, recent) = split_recent(all, PAGE);
+        assert_eq!((earlier.len(), recent.len()), (700, 500));
+        assert_eq!(recent[0], Entry::User("prompt 700".into()));
+        assert_eq!(earlier[699], Entry::User("prompt 699".into()));
+        let (none, short) = split_recent(vec![Entry::Info("x".into())], PAGE);
+        assert!(none.is_empty() && short.len() == 1);
     }
 
     #[test]
