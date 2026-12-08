@@ -386,6 +386,10 @@ impl App {
             #[cfg(feature = "shot")]
             shot,
         };
+        if app.tracks_position() {
+            // What was typed but not sent when pipclaw was last closed.
+            app.input = app.state.take_draft();
+        }
         if app.log.is_empty() && app.state.session_id.is_some() {
             app.load_history();
             // Reopened after a finished task: show where the conversation ended.
@@ -1877,6 +1881,9 @@ impl eframe::App for App {
         if !self.tracks_position() {
             return;
         }
+        // Keep an unsent message for next time; saved only here, not while typing.
+        self.state.keep_draft(&self.input);
+        let _ = self.state.save();
         if let Some(p) = self.last_outer
             && self.pos.saved.is_none_or(|s| !same_pos(s, p))
         {

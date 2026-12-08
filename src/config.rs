@@ -361,6 +361,16 @@ pub struct State {
     pub session_id: Option<String>,
     /// Recent sessions, newest first.
     pub sessions: Vec<SessionInfo>,
+    /// A message typed but not sent when pipclaw was closed.
+    pub draft: Option<Draft>,
+}
+
+/// Unsent text and the conversation it was typed in (`None`: a new one).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Draft {
+    pub session: Option<String>,
+    pub text: String,
 }
 
 /// A past conversation the user can switch back to.
@@ -402,6 +412,21 @@ impl State {
         self.sessions.retain(|s| s.id != id);
         if self.session_id.as_deref() == Some(id) {
             self.session_id = None;
+        }
+    }
+
+    /// Keep `text` as the unsent message of the current conversation
+    /// (nothing is kept for an empty box).
+    pub fn keep_draft(&mut self, text: &str) {
+        self.draft = (!text.trim().is_empty()).then(|| Draft { session: self.session_id.clone(), text: text.to_string() });
+    }
+
+    /// The unsent message kept for the current conversation, if any; it is
+    /// handed over once, so a later save doesn't bring it back again.
+    pub fn take_draft(&mut self) -> String {
+        match self.draft.take() {
+            Some(d) if d.session == self.session_id => d.text,
+            _ => String::new(),
         }
     }
 
@@ -713,5 +738,29 @@ ask = [\"mine\"]
         let s: State = toml::from_str("session_id = \"abc\"").unwrap();
         assert_eq!(s.session_id.as_deref(), Some("abc"));
         assert!(s.sessions.is_empty());
+    }
+
+    #[test]
+    fn an_unsent_message_comes_back_in_its_conversation() {
+        let mut s = State::default();
+        s.remember("a", "first", "C:/w", 1);
+        s.keep_draft("반쯤 쓴 메시지 \"따옴표\"");
+        let back: State = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        let mut back2 = back.clone();
+        assert_eq!(back2.take_draft(), "반쯤 쓴 메시지 \"따옴표\"");
+        assert_eq!(back2.take_draft(), "", "handed over once");
+
+        // A new conversation keeps its own draft too.
+        let mut n = State::default();
+        n.keep_draft("new one");
+        assert_eq!(n.draft.as_ref().unwrap().session, None);
+        assert_eq!(n.take_draft(), "new one");
+
+        // Not shown in another conversation; an empty box keeps nothing.
+        let mut other = back;
+        other.session_id = Some("b".into());
+        assert_eq!(other.take_draft(), "");
+        other.keep_draft("   ");
+        assert_eq!(other.draft, None);
     }
 }
