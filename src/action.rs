@@ -264,6 +264,11 @@ pub fn perform(input: Input) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where the mouse pointer is now, in screen pixels.
+pub fn pointer() -> Option<(i32, i32)> {
+    Enigo::new(&Settings::default()).ok()?.location().ok()
+}
+
 /// Whether text should go through the clipboard. Synthetic keystrokes for
 /// anything beyond plain ASCII (Hangul, kana, accents, emoji, …) can be
 /// mangled by input methods and some apps when they arrive fast, and long

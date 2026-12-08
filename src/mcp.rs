@@ -329,6 +329,11 @@ fn look(state: &mut State, args: &Value, default: bool, first: Duration) -> anyh
     Ok(vec![image(png), text(note)])
 }
 
+/// Whether a point lies on any of `rects` (x, y, w, h).
+fn covers(rects: &screen::Mask, (x, y): (i32, i32)) -> bool {
+    rects.iter().any(|&(rx, ry, w, h)| x >= rx && x < rx + w && y >= ry && y < ry + h)
+}
+
 fn set_gui_hidden(hidden: bool) {
     let _ = ipc::request(&platform::socket_name(), &Request::SetHidden { hidden }, Duration::from_secs(1));
 }
@@ -437,7 +442,25 @@ fn act(state: &mut State, input: Input) -> anyhow::Result<()> {
         Input::Move(x, y) => Some((*x, *y)),
         _ => None,
     };
-    action::perform(input)?;
+    // Screenshots leave pipclaw's window out, so Claude may aim at something
+    // it covers. Take it out of the way for a click or scroll there, as for
+    // a screenshot (a scroll without a point acts where the mouse is).
+    let target = match &input {
+        Input::Click { .. } | Input::Scroll { at: Some(_), .. } => at,
+        Input::Scroll { at: None, .. } => action::pointer(),
+        _ => None,
+    };
+    let covered = target.is_some_and(|p| covers(&platform::own_window_rects(), p));
+    if covered {
+        set_gui_hidden(true);
+    }
+    let done = action::perform(input);
+    if covered {
+        // Let the app take the input before the window comes back over it.
+        std::thread::sleep(Duration::from_millis(80));
+        set_gui_hidden(false);
+    }
+    done?;
     if at.is_some() {
         state.pointer = at;
     }
@@ -779,6 +802,16 @@ mod tests {
         let off = element("Far", 9000);
         assert_eq!(describe_element(2, &off, s.last.as_ref()), r#"[2] button "Far" (not on the latest screenshot)"#);
         assert_eq!(describe_element(3, &off, None), r#"[3] button "Far""#);
+    }
+
+    #[test]
+    fn a_point_under_the_window_is_covered() {
+        let win = [(100, 50, 360, 200)];
+        assert!(covers(&win, (100, 50)));
+        assert!(covers(&win, (459, 249)));
+        assert!(!covers(&win, (460, 100)), "right edge is outside");
+        assert!(!covers(&win, (200, 250)), "bottom edge is outside");
+        assert!(!covers(&[], (0, 0)));
     }
 
     #[test]
