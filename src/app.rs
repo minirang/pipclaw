@@ -394,8 +394,14 @@ impl App {
             // What was typed but not sent when pipclaw was last closed.
             app.input = app.state.take_draft();
         }
-        if app.log.is_empty() && app.state.session_id.is_some() {
+        if app.state.session_id.is_some() {
+            // Startup warnings (e.g. a hotkey in use) go after the past
+            // conversation instead of keeping it from loading.
+            let startup = std::mem::take(&mut app.log);
             app.load_history();
+            for e in startup {
+                app.push(e);
+            }
             // Reopened after a finished task: show where the conversation ended.
             if !app.log.is_empty() {
                 app.mode = Mode::Done;
@@ -924,7 +930,7 @@ impl App {
 
     fn on_answer_action(&mut self, action: timeline::Action) {
         let text = |log: &[Entry], i: usize| match log.get(i) {
-            Some(Entry::Result { text, .. }) => Some(text.clone()),
+            Some(Entry::Result { text, .. }) | Some(Entry::User(text)) => Some(text.clone()),
             _ => None,
         };
         match action {

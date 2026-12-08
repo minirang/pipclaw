@@ -318,7 +318,23 @@ fn entry(ui: &mut Ui, e: &Entry, spinning: bool, cache: &mut CommonMarkCache, in
         Entry::User(t) => {
             ui.add_space(4.0);
             barred(ui, ui::pal().accent, |ui| {
-                ui.add(egui::Label::new(RichText::new(t).font(ui::bold_font(13.5)).color(ui::pal().text)).wrap());
+                // Copy sits to the right on hover; its room is always kept so
+                // the text doesn't rewrap when the pointer moves.
+                ui.horizontal_top(|ui| {
+                    let room = 52.0;
+                    let w = (ui.available_width() - room).max(60.0);
+                    ui.allocate_ui(egui::vec2(w, 0.0), |ui| {
+                        ui.add(egui::Label::new(RichText::new(t).font(ui::bold_font(13.5)).color(ui::pal().text)).wrap());
+                    });
+                    if tools.show {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            let copy = if tools.copied { "Copied" } else { "Copy" };
+                            if text_action(ui, copy, "Copy this message", ui::pal().dim) {
+                                action = Some(Action::Copy(index));
+                            }
+                        });
+                    }
+                });
             });
         }
         Entry::Text(t) => {
