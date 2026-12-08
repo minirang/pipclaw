@@ -124,7 +124,13 @@ pub enum Item {
     Screenshot(Vec<u8>),
     /// A line that wasn't JSON, shown as-is.
     Raw(String),
+    /// Something claude is doing on its own, e.g. compacting the conversation.
+    Status(String),
 }
+
+pub const COMPACTING: &str = "Compacting the conversation…";
+pub const COMPACTED: &str = "Conversation compacted to fit; it continues as before";
+pub const COMPACT_FAILED: &str = "The conversation could not be compacted";
 
 /// Friendly label and detail for our own `mcp__pc__*` tools.
 fn pc_tool(tool: &str, input: &Value) -> Option<(String, String)> {
@@ -365,6 +371,19 @@ pub fn parse_line(line: &str) -> LineInfo {
             info.items.push(Item::Result { text, meta, is_error });
             info.is_result = true;
         }
+        // A long conversation is summarized by claude to fit; the stream says
+        // when that starts ("status") and when it is done (the boundary, also
+        // written to the transcript).
+        Some("system") => match v.get("subtype").and_then(Value::as_str) {
+            Some("status") if v.get("status").and_then(Value::as_str) == Some("compacting") => {
+                info.items.push(Item::Status(COMPACTING.into()));
+            }
+            Some("status") if v.get("compact_result").and_then(Value::as_str).is_some_and(|r| r != "success") => {
+                info.items.push(Item::Status(COMPACT_FAILED.into()));
+            }
+            Some("compact_boundary") => info.items.push(Item::Status(COMPACTED.into())),
+            _ => {}
+        },
         _ => {}
     }
     info
@@ -938,6 +957,25 @@ line").unwrap();
         }
         drop(kept);
     }
+    #[test]
+    fn compaction_in_the_stream_is_reported() {
+        let start = parse_line(r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s"}"#);
+        assert_eq!(start.items, vec![Item::Status(COMPACTING.into())]);
+        let done = parse_line(
+            r#"{"type":"system","subtype":"compact_boundary","session_id":"s","compact_metadata":{"trigger":"auto","pre_tokens":180000}}"#,
+        );
+        assert_eq!(done.items, vec![Item::Status(COMPACTED.into())]);
+        assert_eq!(done.session_id.as_deref(), Some("s"));
+        // Other system lines (init, status cleared) show nothing.
+        assert!(parse_line(r#"{"type":"system","subtype":"init","session_id":"s"}"#).items.is_empty());
+        assert!(parse_line(r#"{"type":"system","subtype":"status","status":null}"#).items.is_empty());
+        assert!(parse_line(r#"{"type":"system","subtype":"status","status":null,"compact_result":"success"}"#).items.is_empty());
+        let failed = parse_line(r#"{"type":"system","subtype":"status","status":null,"compact_result":"failed"}"#);
+        assert_eq!(failed.items, vec![Item::Status(COMPACT_FAILED.into())]);
+        // The summary claude feeds itself afterwards is not shown.
+        assert!(parse_line(r#"{"type":"user","message":{"role":"user","content":"This session is being continued from a previous conversation"},"session_id":"s"}"#).items.is_empty());
+    }
+
     #[cfg(windows)]
     #[test]
     fn kill_takes_down_grandchildren() {

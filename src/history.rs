@@ -44,7 +44,10 @@ fn is_typed_prompt(t: &str) -> bool {
 /// Entries for one transcript line.
 pub fn parse_transcript_line(line: &str) -> Vec<Entry> {
     let Ok(v) = serde_json::from_str::<Value>(line) else { return Vec::new() };
-    if v.get("isSidechain").and_then(Value::as_bool) == Some(true) || v.get("isMeta").and_then(Value::as_bool) == Some(true) {
+    // Subagent work, injected context and the summary claude writes when it
+    // compacts a long conversation are not part of what the user saw.
+    let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+    if flag("isSidechain") || flag("isMeta") || flag("isCompactSummary") {
         return Vec::new();
     }
     match v.get("type").and_then(Value::as_str) {
@@ -67,7 +70,8 @@ pub fn parse_transcript_line(line: &str) -> Vec<Entry> {
             }
             to_entries(claude::parse_line(line).items)
         }
-        Some("assistant") => to_entries(claude::parse_line(line).items),
+        // "system" lines show only where the conversation was compacted.
+        Some("assistant" | "system") => to_entries(claude::parse_line(line).items),
         _ => Vec::new(),
     }
 }
@@ -77,6 +81,8 @@ fn to_entries(items: Vec<Item>) -> Vec<Entry> {
         .into_iter()
         // Old screenshots aren't worth decoding; the tool row says one was taken.
         .filter(|i| !matches!(i, Item::Screenshot(_)))
+        // Only the finished compaction is worth a line in an old conversation.
+        .filter(|i| !matches!(i, Item::Status(s) if s == claude::COMPACTING))
         .map(Entry::from)
         .collect()
 }
@@ -144,6 +150,29 @@ mod tests {
                 Entry::Result { text: "Notepad is **open**.".into(), meta: String::new(), is_error: false },
                 Entry::User("thanks".into()),
                 Entry::Result { text: "You're welcome".into(), meta: String::new(), is_error: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_compacted_conversation_shows_one_line_not_the_summary() {
+        // Shaped like Claude Code's transcript around an automatic compaction.
+        let t = r#"{"type":"user","message":{"role":"user","content":"first task"}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Done with the first."}]}}
+{"parentUuid":null,"type":"system","subtype":"compact_boundary","content":"Conversation compacted","level":"info","compactMetadata":{"trigger":"auto","preTokens":901233}}
+{"type":"user","isVisibleInTranscriptOnly":true,"isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation."}}
+{"type":"user","message":{"role":"user","content":"second task"}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Done with the second."}]}}"#;
+        let entries = from_transcript(t);
+        let answer = |s: &str| Entry::Result { text: s.into(), meta: String::new(), is_error: false };
+        assert_eq!(
+            entries,
+            vec![
+                Entry::User("first task".into()),
+                answer("Done with the first."),
+                Entry::Info(claude::COMPACTED.into()),
+                Entry::User("second task".into()),
+                answer("Done with the second."),
             ]
         );
     }

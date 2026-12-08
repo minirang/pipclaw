@@ -1091,6 +1091,15 @@ impl App {
                                     self.push(Entry::Notice(p.message()));
                                 }
                             }
+                            claude::Item::Status(s) => {
+                                // "Compacting…" turns into "compacted" when done, or a repeat shows once.
+                                if let Some(Entry::Info(t)) = self.log.last()
+                                    && (t == claude::COMPACTING || *t == s)
+                                {
+                                    self.log.pop();
+                                }
+                                self.push(Entry::Info(s));
+                            }
                             other => self.push(Entry::from(other)),
                         }
                     }

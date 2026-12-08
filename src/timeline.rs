@@ -51,6 +51,7 @@ impl From<Item> for Entry {
             Item::ToolError(t) => Entry::ToolError(t),
             Item::Result { text, meta, is_error } => Entry::Result { text, meta: meta.summary(), is_error },
             Item::Raw(t) => Entry::Stderr(t),
+            Item::Status(t) => Entry::Info(t),
             // Turned into a texture by the app, which owns the egui context.
             Item::Screenshot(_) => Entry::Screenshot(None),
         }
