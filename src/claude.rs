@@ -514,13 +514,25 @@ pub fn is_auto_path(claude_path: &str) -> bool {
     p.is_empty() || p.eq_ignore_ascii_case("claude")
 }
 
+/// A full path (not a bare program name) to a file that isn't there.
+fn is_missing_file_path(claude_path: &str) -> bool {
+    let p = Path::new(claude_path.trim());
+    p.components().count() > 1 && !p.exists()
+}
+
 /// Find the claude CLI. An explicit `claude_path` is used as given. Otherwise:
 /// `claude` on PATH (not an npm batch shim), then the native installer's
 /// location, then the copy bundled with Claude Desktop (newest version, so
 /// Desktop updates are followed automatically).
 pub fn locate_claude(claude_path: &str) -> anyhow::Result<PathBuf> {
     if !is_auto_path(claude_path) {
-        return check_program(claude_path, platform::resolve_program(claude_path).filter(|p| p.is_file()));
+        let chosen = check_program(claude_path, platform::resolve_program(claude_path).filter(|p| p.is_file()));
+        // A path picked earlier disappears when Claude Desktop updates (the
+        // version is in its folder name): use the current claude instead.
+        return match chosen {
+            Err(e) if is_missing_file_path(claude_path) => locate_claude("").map_err(|_| e),
+            other => other,
+        };
     }
     let on_path = platform::resolve_program("claude");
     if let Some(p) = on_path.as_ref().filter(|p| !is_batch_file(p)) {
@@ -761,8 +773,8 @@ line").unwrap();
         assert_eq!(newest_version(Vec::<(String, char)>::new()), None);
     }
     #[test]
-    fn explicit_missing_path_is_reported() {
-        let e = locate_claude(r"Z:\nope\claude.exe").unwrap_err().to_string();
+    fn explicit_missing_program_name_is_reported() {
+        let e = locate_claude("definitely-not-claude-xyz").unwrap_err().to_string();
         assert!(e.contains("claude_path"), "{e}");
     }
     #[test]
@@ -957,6 +969,22 @@ line").unwrap();
         }
         drop(kept);
     }
+    #[test]
+    fn a_chosen_path_that_is_gone_falls_back_to_finding_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("claude-code").join("2.1.335").join("b4d854cb6e07").join("claude.exe");
+        let gone = gone.to_string_lossy();
+        // Same as leaving the setting empty, whether or not claude is installed here.
+        assert_eq!(locate_claude(&gone).ok(), locate_claude("").ok());
+        if locate_claude("").is_err() {
+            assert!(locate_claude(&gone).unwrap_err().to_string().contains("2.1.335"), "the error names the chosen path");
+        }
+        // A file that exists is used as given, even if it is not the newest.
+        let there = dir.path().join("my-claude.exe");
+        std::fs::write(&there, b"").unwrap();
+        assert_eq!(locate_claude(&there.to_string_lossy()).unwrap(), there);
+    }
+
     #[test]
     fn compaction_in_the_stream_is_reported() {
         let start = parse_line(r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s"}"#);
