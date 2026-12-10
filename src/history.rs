@@ -107,7 +107,7 @@ fn mark_answers(entries: &mut [Entry]) {
                 entries[i] = Entry::Result { text: t.clone(), meta: String::new(), is_error: false };
                 answered = true;
             }
-            Entry::Tool { .. } if !answered => answered = true, // turn ended on a tool: no answer text
+            Entry::Tool { .. } | Entry::File { .. } if !answered => answered = true, // turn ended on a tool: no answer text
             _ => {}
         }
     }

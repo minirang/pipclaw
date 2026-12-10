@@ -17,6 +17,11 @@ pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
     std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ())
 }
 
+/// Open the folder holding `path`; does not wait.
+pub fn show_in_folder(path: &std::path::Path) -> std::io::Result<()> {
+    open_path(path.parent().unwrap_or(path))
+}
+
 /// No PATHEXT on Linux.
 pub(super) fn path_exts() -> Vec<String> {
     Vec::new()

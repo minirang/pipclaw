@@ -98,7 +98,24 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 /// Open a file with the default handler via explorer; does not wait.
 pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
     let mut cmd = std::process::Command::new("explorer");
-    cmd.arg(path);
+    cmd.arg(explorer_path(path));
+    no_console(&mut cmd);
+    cmd.spawn().map(|_| ())
+}
+
+/// `path` as Explorer reads it: `C:/a/b` opens Documents instead, so use
+/// backslashes (web addresses are left as they are).
+fn explorer_path(path: &std::path::Path) -> std::path::PathBuf {
+    let s = path.to_string_lossy();
+    if s.contains("://") { path.to_path_buf() } else { s.replace('/', "\\").into() }
+}
+
+/// Open the folder holding `path` with it selected; does not wait.
+pub fn show_in_folder(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("explorer");
+    // explorer wants `/select,"path"` as one argument, quoted inside.
+    cmd.raw_arg(format!("/select,\"{}\"", explorer_path(path).display()));
     no_console(&mut cmd);
     cmd.spawn().map(|_| ())
 }

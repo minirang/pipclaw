@@ -275,6 +275,8 @@ impl App {
     /// `notes` are shown in the log at start (welcome, settings problems).
     fn new(cc: &eframe::CreationContext<'_>, config: Config, waker: Waker, gui_rx: Receiver<GuiMsg>, notes: Vec<Entry>) -> Self {
         ui::install_fonts(&cc.egui_ctx);
+        // Pictures in answers (local image files).
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         ui::set_theme(&cc.egui_ctx, config.ui.theme == "light");
         let _ = waker.ctx.set(cc.egui_ctx.clone());
         let visible = waker.visible.clone();
@@ -481,6 +483,18 @@ impl App {
     }
 
     /// Show an error where the user can see it (an idle bar hides the log).
+    /// Open a file or folder Claude made or mentioned (or show it in its folder).
+    fn open_local(&mut self, path: &std::path::Path, in_folder: bool) {
+        if !path.exists() {
+            self.show_error(format!("It is no longer there: {}", path.display()));
+            return;
+        }
+        let done = if in_folder { crate::platform::show_in_folder(path) } else { crate::platform::open_path(path) };
+        if let Err(e) = done {
+            self.show_error(format!("Could not open {}: {e}", path.display()));
+        }
+    }
+
     fn show_error(&mut self, text: impl Into<String>) {
         self.push(Entry::Error(text.into()));
         self.expand();
@@ -947,6 +961,11 @@ impl App {
             }
             timeline::Action::StopSpeaking => self.hush(),
             timeline::Action::ShowEarlier => self.show_earlier(),
+            timeline::Action::OpenFile(i) | timeline::Action::ShowInFolder(i) => {
+                let Some(Entry::File { path, .. }) = self.log.get(i) else { return };
+                let path = std::path::PathBuf::from(path);
+                self.open_local(&path, matches!(action, timeline::Action::ShowInFolder(_)));
+            }
         }
     }
 
@@ -1864,6 +1883,24 @@ impl eframe::App for App {
                         .inner;
                     if let Some(a) = action {
                         self.on_answer_action(a);
+                    }
+                    // A clicked file link in an answer opens in its app, not the browser.
+                    let files: Vec<std::path::PathBuf> = ui.ctx().output_mut(|o| {
+                        let mut files = Vec::new();
+                        o.commands.retain(|c| match c {
+                            egui::OutputCommand::OpenUrl(u) => match timeline::local_path(&u.url) {
+                                Some(p) => {
+                                    files.push(p);
+                                    false
+                                }
+                                None => true,
+                            },
+                            _ => true,
+                        });
+                        files
+                    });
+                    for f in files {
+                        self.open_local(&f, false);
                     }
                 }
             });

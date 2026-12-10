@@ -126,6 +126,41 @@ pub enum Item {
     Raw(String),
     /// Something claude is doing on its own, e.g. compacting the conversation.
     Status(String),
+    /// A file Claude wrote, edited or shared: what it did and the full path.
+    File { verb: String, path: String },
+    /// A web page a tool made, e.g. a published artifact.
+    Link { label: String, url: String },
+}
+
+/// Files a tool call writes or shares, with the verb to show.
+fn file_tool(tool: &str, input: &Value) -> Option<(&'static str, Vec<String>)> {
+    let one = |k: &str| input.get(k).and_then(Value::as_str).map(|s| vec![s.to_string()]);
+    let (verb, paths) = match tool {
+        "Write" => ("Write", one("file_path")?),
+        "Edit" | "MultiEdit" => ("Edit", one("file_path")?),
+        "NotebookEdit" => ("Edit", one("notebook_path")?),
+        "SendUserFile" => (
+            "Shared",
+            input.get("files")?.as_array()?.iter().filter_map(Value::as_str).map(String::from).collect(),
+        ),
+        _ => return None,
+    };
+    let paths: Vec<String> = paths.into_iter().filter(|p| !p.trim().is_empty()).collect();
+    (!paths.is_empty()).then_some((verb, paths))
+}
+
+/// claude.ai pages a tool result points to (artifacts), in order, once each.
+fn artifact_links(text: &str) -> Vec<String> {
+    static URL: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"https://claude\.ai/[^\s"'<>()\[\]`]*artifact[^\s"'<>()\[\]`]*"#).unwrap());
+    let mut out: Vec<String> = Vec::new();
+    for m in URL.find_iter(text) {
+        let u = m.as_str().trim_end_matches(['.', ',', ';', ':']).to_string();
+        if !out.contains(&u) {
+            out.push(u);
+        }
+    }
+    out
 }
 
 pub const COMPACTING: &str = "Compacting the conversation…";
@@ -338,6 +373,12 @@ pub fn parse_line(line: &str) -> LineInfo {
                     Some("tool_use") => {
                         let name = item.get("name").and_then(Value::as_str).unwrap_or("?");
                         let input = item.get("input").cloned().unwrap_or(Value::Null);
+                        if let Some((verb, paths)) = file_tool(name, &input) {
+                            for path in paths {
+                                info.items.push(Item::File { verb: verb.into(), path });
+                            }
+                            continue;
+                        }
                         let (name, detail) = pc_tool(name, &input)
                             .unwrap_or_else(|| (name.to_string(), item.get("input").map(summarize_tool_input).unwrap_or_default()));
                         info.items.push(Item::Tool { name, detail });
@@ -357,6 +398,10 @@ pub fn parse_line(line: &str) -> LineInfo {
                     item.get("content").and_then(Value::as_array).into_iter().flatten().find_map(image_block)
                 {
                     info.items.push(Item::Screenshot(png));
+                } else {
+                    for url in artifact_links(&tool_result_text(item)) {
+                        info.items.push(Item::Link { label: "Artifact".into(), url });
+                    }
                 }
             }
         }
@@ -969,6 +1014,37 @@ line").unwrap();
         }
         drop(kept);
     }
+    #[test]
+    fn written_and_shared_files_become_file_rows() {
+        let l = parse_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"C:\\work\\보고서.md","content":"x"}}]}}"#,
+        );
+        assert_eq!(l.items, vec![Item::File { verb: "Write".into(), path: r"C:\work\보고서.md".into() }]);
+        let l = parse_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"SendUserFile","input":{"files":["C:/a/chart.png","C:/a/data.xlsx"],"status":"normal"}}]}}"#,
+        );
+        assert_eq!(
+            l.items,
+            vec![
+                Item::File { verb: "Shared".into(), path: "C:/a/chart.png".into() },
+                Item::File { verb: "Shared".into(), path: "C:/a/data.xlsx".into() },
+            ]
+        );
+        // Without a path it stays an ordinary tool row.
+        let l = parse_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{}}]}}"#);
+        assert!(matches!(l.items[..], [Item::Tool { .. }]));
+    }
+
+    #[test]
+    fn artifact_addresses_in_tool_results_become_links() {
+        let l = parse_line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"Published. URL: https://claude.ai/artifact/0f1e2d3c-aaaa. Again: https://claude.ai/artifact/0f1e2d3c-aaaa"}]}]}}"#,
+        );
+        assert_eq!(l.items, vec![Item::Link { label: "Artifact".into(), url: "https://claude.ai/artifact/0f1e2d3c-aaaa".into() }]);
+        let plain = parse_line(r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"see https://claude.ai/settings"}]}}"#);
+        assert!(plain.items.is_empty(), "other claude.ai pages are not artifacts");
+    }
+
     #[test]
     fn a_chosen_path_that_is_gone_falls_back_to_finding_claude() {
         let dir = tempfile::tempdir().unwrap();

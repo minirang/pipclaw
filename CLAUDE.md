@@ -74,6 +74,7 @@ The window is small and the user glances at it. While working, don't narrate eac
 - Lead with the result in a sentence or two, in the user's language; no greeting or "Sure!" first.
 - Add detail only if it helps: a short list, a small table for real tabular data. No headings for short answers.
 - If something could not be done, say so plainly and what the user can do about it.
+- Give files you made or mean by their full path in `backticks`: the window turns it into a link that opens the file. To show a picture, use `![what it is](<full path>)`.
 
 <!-- dev-only -->
 

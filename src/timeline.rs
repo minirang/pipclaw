@@ -30,6 +30,10 @@ pub enum Entry {
     Stderr(String),
     /// A screenshot Claude looked at; only the latest keeps its image.
     Screenshot(Option<Thumb>),
+    /// A file Claude wrote, edited or shared; its path opens it.
+    File { verb: String, path: String },
+    /// A web page a tool made (an artifact); opens in the browser.
+    Link { label: String, url: String },
 }
 
 /// A screenshot texture (Debug prints its size only).
@@ -52,6 +56,8 @@ impl From<Item> for Entry {
             Item::Result { text, meta, is_error } => Entry::Result { text, meta: meta.summary(), is_error },
             Item::Raw(t) => Entry::Stderr(t),
             Item::Status(t) => Entry::Info(t),
+            Item::File { verb, path } => Entry::File { verb, path },
+            Item::Link { label, url } => Entry::Link { label, url },
             // Turned into a texture by the app, which owns the egui context.
             Item::Screenshot(_) => Entry::Screenshot(None),
         }
@@ -74,16 +80,180 @@ pub fn notify_entry(text: String) -> Entry {
     if text.starts_with("Blocked") { Entry::Notice(text) } else { Entry::Info(text) }
 }
 
-/// Render markdown (headings, lists, emphasis, code, tables, links) in `color`.
+/// Render markdown (headings, lists, emphasis, code, tables, links, local
+/// pictures) in `color`. File paths in it become links that open them.
 fn markdown(ui: &mut Ui, cache: &mut CommonMarkCache, text: &str, color: egui::Color32) {
+    let text = linked_cached(text);
     ui.scope(|ui| {
         // egui shows **strong** by color, not weight: give it the strongest
         // contrast of the theme so it stands out from the base text.
         let v = ui.visuals_mut();
         v.widgets.noninteractive.fg_stroke.color = color;
         v.widgets.active.fg_stroke.color = if ui::is_light() { egui::Color32::BLACK } else { egui::Color32::WHITE };
-        CommonMarkViewer::new().show(ui, cache, text);
+        CommonMarkViewer::new().max_image_width(Some(ui.available_width().max(60.0) as usize)).show(ui, cache, &text);
     });
+}
+
+/// `link_paths` of `text`, remembered (answers are drawn every frame).
+fn linked_cached(text: &str) -> std::rc::Rc<str> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static DONE: RefCell<HashMap<String, std::rc::Rc<str>>> = RefCell::new(HashMap::new());
+    }
+    DONE.with(|d| {
+        let mut d = d.borrow_mut();
+        if let Some(t) = d.get(text) {
+            return t.clone();
+        }
+        if d.len() > 2000 {
+            d.clear();
+        }
+        let t: std::rc::Rc<str> = link_paths(text, &|p| p.exists()).into();
+        d.insert(text.to_string(), t.clone());
+        t
+    })
+}
+
+/// Make file paths in markdown clickable and local pictures showable:
+/// markdown links and images to local paths get a `file:///` address, and
+/// a full path written plainly or in `code` becomes a link when `exists`.
+/// Fenced code blocks are left alone.
+pub fn link_paths(text: &str, exists: &dyn Fn(&std::path::Path) -> bool) -> String {
+    use std::sync::LazyLock;
+    static PIECE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?P<md>!?\[[^\]\n]*\]\([^)\n]+\))|(?P<code>`[^`\n]+`)|(?P<bare>(?:[A-Za-z]:\\|\\\\)[^\s`<>"|*?()\[\]]+)"#,
+        )
+        .unwrap()
+    });
+    static MD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^(!?\[[^\]\n]*\])\((.+)\)$").unwrap());
+    let mut out = String::with_capacity(text.len());
+    let mut fenced = false;
+    for line in text.split_inclusive('\n') {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fenced = !fenced;
+        }
+        if fenced || t.starts_with("```") || t.starts_with("~~~") {
+            out.push_str(line);
+            continue;
+        }
+        let done = PIECE.replace_all(line, |c: &regex::Captures| {
+            let all = &c[0];
+            if c.name("md").is_some() {
+                let Some(m) = MD.captures(all) else { return all.to_string() };
+                let dest = m[2].trim().trim_start_matches('<').trim_end_matches('>');
+                match is_local_path(dest) {
+                    true => format!("{}(<{}>)", &m[1], file_uri(dest)),
+                    false => all.to_string(),
+                }
+            } else if c.name("code").is_some() {
+                let inner = all.trim_matches('`').trim();
+                if is_local_path(inner) && exists(std::path::Path::new(inner)) {
+                    format!("[{all}](<{}>)", file_uri(inner))
+                } else {
+                    all.to_string()
+                }
+            } else {
+                // A plain path may run straight into Korean words after it
+                // ("C:\\a.png에"): drop such trailing letters until it exists.
+                // ASCII is never dropped, so "C:\\My File.png" can't become C:\\My.
+                let mut p = all;
+                loop {
+                    let t = p.trim_end_matches(['.', ',', ';', ':', '\'', '"']);
+                    if !t.is_empty() && exists(std::path::Path::new(t)) {
+                        // (backslashes doubled so markdown shows them as written)
+                        return format!("[{}](<{}>){}", t.replace('\\', "\\\\"), file_uri(t), &all[t.len()..]);
+                    }
+                    match t.chars().last() {
+                        Some(c) if !c.is_ascii() => p = &t[..t.len() - c.len_utf8()],
+                        _ => break,
+                    }
+                }
+                all.to_string()
+            }
+        });
+        out.push_str(&done);
+    }
+    out
+}
+
+/// A full local path (Windows drive or UNC, Unix absolute) or `file://` address.
+fn is_local_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    s.starts_with("file://")
+        || (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || s.starts_with("\\\\")
+        || (s.starts_with('/') && !s.starts_with("//"))
+}
+
+/// `file:///` address of a local path.
+fn file_uri(p: &str) -> String {
+    if p.starts_with("file://") {
+        return p.to_string();
+    }
+    let mut s = String::new();
+    for ch in p.chars() {
+        match ch {
+            '\\' => s.push('/'),
+            ' ' => s.push_str("%20"),
+            '%' => s.push_str("%25"),
+            '#' => s.push_str("%23"),
+            '?' => s.push_str("%3F"),
+            '<' => s.push_str("%3C"),
+            '>' => s.push_str("%3E"),
+            c => s.push(c),
+        }
+    }
+    if s.starts_with("//") {
+        format!("file:{s}")
+    } else if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
+    }
+}
+
+/// The local file a clicked link means, if it is one (`file://` address or
+/// plain path); web addresses are `None`.
+pub fn local_path(url: &str) -> Option<std::path::PathBuf> {
+    if let Some(rest) = url.strip_prefix("file://") {
+        let decoded = percent_decode(rest);
+        let p = match decoded.strip_prefix('/') {
+            // file:///C:/x -> C:/x ; file:///home/x -> /home/x
+            Some(r) if r.as_bytes().get(1) == Some(&b':') => r.to_string(),
+            Some(_) => decoded.clone(),
+            // file://host/share -> \\host\share
+            None => format!("//{decoded}"),
+        };
+        return Some(native(&p));
+    }
+    is_local_path(url).then(|| native(url))
+}
+
+/// A path with this system's separators (Explorer misreads `C:/a/b`).
+fn native(p: &str) -> std::path::PathBuf {
+    if cfg!(windows) { p.replace('/', "\\").into() } else { p.into() }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// What the user asked for on an answer.
@@ -95,6 +265,9 @@ pub enum Action {
     StopSpeaking,
     /// Bring back older entries of the conversation.
     ShowEarlier,
+    /// Open the file of entry n / show it in its folder.
+    OpenFile(usize),
+    ShowInFolder(usize),
 }
 
 /// Remembers how tall each entry was, so a long conversation only draws the
@@ -356,6 +529,53 @@ fn entry(ui: &mut Ui, e: &Entry, spinning: bool, cache: &mut CommonMarkCache, in
                 }
             });
         }
+        Entry::File { verb, path } => {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_space(14.0);
+                ui::tag(ui, verb, ui::pal().dim);
+                // "Folder" shows on hover; its room is kept so nothing shifts.
+                let w = (ui.available_width() - 50.0).max(40.0);
+                ui.allocate_ui(vec2(w, 18.0), |ui| {
+                    // The file name first (a long path would hide it), then its folder.
+                    let p = std::path::Path::new(path);
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+                    let folder = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
+                    let mut job = egui::text::LayoutJob::default();
+                    let fmt = |color| egui::TextFormat { font_id: ui::mono(11.5), color, ..Default::default() };
+                    job.append(&name, 0.0, fmt(ui::pal().accent));
+                    if !folder.is_empty() {
+                        job.append(&folder, 8.0, fmt(ui::pal().faint));
+                    }
+                    let r = ui
+                        .add(egui::Label::new(job).truncate().sense(egui::Sense::click()));
+                    if r.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if r.clicked() {
+                        action = Some(Action::OpenFile(index));
+                    }
+                });
+                if tools.show && text_action(ui, "Folder", "Show it in its folder", ui::pal().dim) {
+                    action = Some(Action::ShowInFolder(index));
+                }
+            });
+        }
+        Entry::Link { label, url } => {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_space(14.0);
+                ui::tag(ui, label, ui::pal().dim);
+                let r = ui
+                    .add(egui::Label::new(RichText::new(url).font(ui::mono(11.5)).color(ui::pal().accent)).truncate().sense(egui::Sense::click()));
+                if r.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if r.clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            });
+        }
         Entry::ToolError(t) => {
             ui.horizontal(|ui| {
                 icon_slot(ui, Icon::Cross, ui::pal().red);
@@ -459,5 +679,43 @@ mod tests {
             Entry::Result { text: "ok".into(), meta: "2.0s".into(), is_error: false }
         );
         assert_eq!(Entry::from(Item::Raw("x".into())), Entry::Stderr("x".into()));
+    }
+    #[test]
+    fn paths_in_answers_become_links_and_pictures() {
+        let have = ["C:\\work\\report.docx", "C:\\work\\chart.png", "C:\\My Files\\a b.txt", "C:\\work"];
+        let exists = |p: &std::path::Path| have.iter().any(|h| std::path::Path::new(h) == p);
+        // In backticks, even with spaces.
+        assert_eq!(
+            link_paths("Saved to `C:\\My Files\\a b.txt`.", &exists),
+            "Saved to [`C:\\My Files\\a b.txt`](<file:///C:/My%20Files/a%20b.txt>)."
+        );
+        // Plain, running into a Korean particle and a period.
+        assert_eq!(
+            link_paths("C:\\work\\report.docx에 저장했습니다.", &exists),
+            "[C:\\\\work\\\\report.docx](<file:///C:/work/report.docx>)에 저장했습니다."
+        );
+        // A plain path with a space is not cut back to its parent folder.
+        assert_eq!(link_paths("see C:\\work\\My File.png now", &exists), "see C:\\work\\My File.png now");
+        // Pictures and links get a file address; web links are left alone.
+        assert_eq!(link_paths("![chart](C:\\work\\chart.png)", &exists), "![chart](<file:///C:/work/chart.png>)");
+        assert_eq!(link_paths("[site](https://example.com)", &exists), "[site](https://example.com)");
+        // Unknown paths and code blocks are untouched.
+        assert_eq!(link_paths("`C:\\nope\\x.txt`", &exists), "`C:\\nope\\x.txt`");
+        let block = "```\nC:\\work\\report.docx\n```\n";
+        assert_eq!(link_paths(block, &exists), block);
+    }
+
+    #[test]
+    fn clicked_file_addresses_map_back_to_paths() {
+        use std::path::PathBuf;
+        assert_eq!(local_path("file:///C:/My%20Files/a%20b.txt"), Some(native("C:/My Files/a b.txt")));
+        assert_eq!(local_path("file:///C:/work/보고서.md"), Some(native("C:/work/보고서.md")));
+        if cfg!(windows) {
+            assert_eq!(local_path("file:///C:/work/a.zip"), Some(PathBuf::from("C:\\work\\a.zip")), "Explorer needs backslashes");
+        }
+        assert_eq!(local_path("C:\\work\\x.png"), Some(PathBuf::from("C:\\work\\x.png")));
+        assert_eq!(local_path("file:///home/me/a.txt"), Some(native("/home/me/a.txt")));
+        assert_eq!(local_path("https://claude.ai/artifact/x"), None);
+        assert_eq!(file_uri("C:\\a#1\\b.png"), "file:///C:/a%231/b.png");
     }
 }
