@@ -1438,7 +1438,7 @@ impl App {
                     let color = if is_current { ui::pal().accent } else { ui::pal().text };
                     let left = egui::UiBuilder::new().max_rect(title_rect).layout(egui::Layout::left_to_right(egui::Align::Center));
                     ui.scope_builder(left, |ui| {
-                        let label = egui::Label::new(egui::RichText::new(s.title.trim()).color(color)).truncate().sense(egui::Sense::click());
+                        let label = egui::Label::new(egui::RichText::new(s.title.trim()).color(color)).truncate().show_tooltip_when_elided(false).sense(egui::Sense::click());
                         let r = ui.add(label).on_hover_text(format!("{}\n{}", s.title.trim(), s.cwd));
                         if r.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1537,7 +1537,7 @@ impl App {
                             .truncate(),
                     );
                 } else {
-                    ui.add(egui::Label::new(egui::RichText::new(&purpose).font(ui::font(12.0)).color(ui::pal().dim)).truncate())
+                    ui.add(egui::Label::new(egui::RichText::new(&purpose).font(ui::font(12.0)).color(ui::pal().dim)).truncate().show_tooltip_when_elided(false))
                         .on_hover_text(format!("{purpose}\nRule: {rule}"));
                 }
                 ui.add_space(2.0);

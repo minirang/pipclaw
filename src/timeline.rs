@@ -524,8 +524,8 @@ fn entry(ui: &mut Ui, e: &Entry, spinning: bool, cache: &mut CommonMarkCache, in
                 }
                 ui::tag(ui, name, if spinning { ui::pal().text } else { ui::pal().dim });
                 if !detail.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(detail).font(ui::mono(11.5)).color(ui::pal().faint)).truncate())
-                        .on_hover_text(detail);
+                    // A cut-off label already shows the whole text on hover.
+                    ui.add(egui::Label::new(RichText::new(detail).font(ui::mono(11.5)).color(ui::pal().faint)).truncate());
                 }
             });
         }
