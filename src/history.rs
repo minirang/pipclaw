@@ -72,6 +72,10 @@ pub fn parse_transcript_line(line: &str) -> Vec<Entry> {
                 }
                 _ => None,
             };
+            // Written when the user stopped a turn: shown as in a live run.
+            if typed.as_deref().is_some_and(claude::is_stop_notice) {
+                return vec![Entry::Info("Stopped".into())];
+            }
             if let Some(t) = typed.filter(|t| is_typed_prompt(t)) {
                 return vec![Entry::User(t.trim().to_string())];
             }
@@ -192,6 +196,22 @@ mod tests {
                 Entry::Info(claude::COMPACTED.into()),
                 Entry::User("second task".into()),
                 answer("Done with the second."),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stopped_turn_reopens_as_stopped() {
+        let t = r#"{"type":"user","message":{"role":"user","content":"ping it"}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"ping -n 60 127.0.0.1"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"The user doesn't want to proceed with this tool use. The tool use was rejected."}]}}
+{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}"#;
+        assert_eq!(
+            from_transcript(t),
+            vec![
+                Entry::User("ping it".into()),
+                Entry::Tool { name: "Bash".into(), detail: "ping -n 60 127.0.0.1".into() },
+                Entry::Info("Stopped".into()),
             ]
         );
     }

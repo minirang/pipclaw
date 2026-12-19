@@ -139,44 +139,80 @@ pub fn link_paths(text: &str, exists: &dyn Fn(&std::path::Path) -> bool) -> Stri
             out.push_str(line);
             continue;
         }
-        let done = PIECE.replace_all(line, |c: &regex::Captures| {
-            let all = &c[0];
+        // Pieces are rewritten one by one; a plain path may take in the
+        // words after it (a path with spaces), so the next piece starts later.
+        let mut pos = 0;
+        for c in PIECE.captures_iter(line) {
+            let m = c.get(0).expect("whole match");
+            if m.start() < pos {
+                continue;
+            }
+            out.push_str(&line[pos..m.start()]);
+            let all = m.as_str();
+            pos = m.end();
             if c.name("md").is_some() {
-                let Some(m) = MD.captures(all) else { return all.to_string() };
-                let dest = m[2].trim().trim_start_matches('<').trim_end_matches('>');
-                match is_local_path(dest) {
-                    true => format!("{}(<{}>)", &m[1], file_uri(dest)),
-                    false => all.to_string(),
+                let dest = MD.captures(all).map(|x| (x[1].to_string(), x[2].trim().trim_start_matches('<').trim_end_matches('>').to_string()));
+                match dest {
+                    Some((label, dest)) if is_local_path(&dest) => out.push_str(&format!("{label}(<{}>)", file_uri(&dest))),
+                    _ => out.push_str(all),
                 }
             } else if c.name("code").is_some() {
                 let inner = all.trim_matches('`').trim();
                 if is_local_path(inner) && exists(std::path::Path::new(inner)) {
-                    format!("[{all}](<{}>)", file_uri(inner))
+                    out.push_str(&format!("[{all}](<{}>)", file_uri(inner)));
                 } else {
-                    all.to_string()
+                    out.push_str(all);
                 }
             } else {
-                // A plain path may run straight into Korean words after it
-                // ("C:\\a.png에"): drop such trailing letters until it exists.
-                // ASCII is never dropped, so "C:\\My File.png" can't become C:\\My.
-                let mut p = all;
-                loop {
-                    let t = p.trim_end_matches(['.', ',', ';', ':', '\'', '"']);
-                    if !t.is_empty() && exists(std::path::Path::new(t)) {
-                        // (backslashes doubled so markdown shows them as written)
-                        return format!("[{}](<{}>){}", t.replace('\\', "\\\\"), file_uri(t), &all[t.len()..]);
+                // Try the path as matched, then with up to 6 following words
+                // ("C:\\My Files\\a b.txt" is matched only up to "My").
+                let mut end = m.end();
+                let mut linked = None;
+                for _ in 0..=6 {
+                    if let Some(p) = existing_path(&line[m.start()..end], exists) {
+                        linked = Some((p.len(), end));
+                        break;
                     }
-                    match t.chars().last() {
-                        Some(c) if !c.is_ascii() => p = &t[..t.len() - c.len_utf8()],
-                        _ => break,
+                    let rest = &line[end..];
+                    let Some(word) = rest.strip_prefix(' ') else { break };
+                    let len = word.find(|ch: char| ch.is_whitespace() || "<>\"|*?`".contains(ch)).unwrap_or(word.len());
+                    if len == 0 {
+                        break;
                     }
+                    end += 1 + len;
                 }
-                all.to_string()
+                match linked {
+                    Some((len, end)) => {
+                        let (p, tail) = line[m.start()..end].split_at(len);
+                        // (backslashes doubled so markdown shows them as written)
+                        out.push_str(&format!("[{}](<{}>){tail}", p.replace('\\', "\\\\"), file_uri(p)));
+                        pos = end;
+                    }
+                    None => out.push_str(all),
+                }
             }
-        });
-        out.push_str(&done);
+        }
+        out.push_str(&line[pos..]);
     }
     out
+}
+
+/// The part of `s` that is an existing path: as written, or with trailing
+/// punctuation and Korean (or other non-ASCII) letters dropped, as in
+/// "C:\\a.png에". ASCII letters are never dropped, so "C:\\work\\My" can't
+/// turn into "C:\\work".
+fn existing_path<'a>(s: &'a str, exists: &dyn Fn(&std::path::Path) -> bool) -> Option<&'a str> {
+    let mut p = s;
+    loop {
+        let t = p.trim_end_matches(['.', ',', ';', ':', '\'', '"']);
+        if !t.is_empty() && exists(std::path::Path::new(t)) {
+            return Some(t);
+        }
+        match t.chars().last() {
+            Some(c) if !c.is_ascii() => p = &t[..t.len() - c.len_utf8()],
+            _ => return None,
+        }
+    }
 }
 
 /// A full local path (Windows drive or UNC, Unix absolute) or `file://` address.
@@ -344,7 +380,7 @@ pub fn show(ui: &mut Ui, visible: egui::Rect, entries: &[Entry], look: Look) -> 
         view.width = width;
     }
     view.heights.resize(entries.len(), f32::NAN);
-    let last_tool = entries.iter().rposition(|e| matches!(e, Entry::Tool { .. }));
+    let last_tool = entries.iter().rposition(|e| matches!(e, Entry::Tool { .. } | Entry::File { .. }));
     let tail_is_tool = last_tool.is_some_and(|i| i + 1 == entries.len());
     let last_answer = entries.iter().rposition(|e| matches!(e, Entry::Result { .. }));
     let origin = ui.cursor().top();
@@ -532,8 +568,12 @@ fn entry(ui: &mut Ui, e: &Entry, spinning: bool, cache: &mut CommonMarkCache, in
         Entry::File { verb, path } => {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.add_space(14.0);
-                ui::tag(ui, verb, ui::pal().dim);
+                if spinning {
+                    ui::spinner(ui, 9.0, ui::pal().accent);
+                } else {
+                    ui.add_space(14.0);
+                }
+                ui::tag(ui, verb, if spinning { ui::pal().text } else { ui::pal().dim });
                 // "Folder" shows on hover; its room is kept so nothing shifts.
                 let w = (ui.available_width() - 50.0).max(40.0);
                 ui.allocate_ui(vec2(w, 18.0), |ui| {
@@ -693,6 +733,11 @@ mod tests {
         assert_eq!(
             link_paths("C:\\work\\report.docx에 저장했습니다.", &exists),
             "[C:\\\\work\\\\report.docx](<file:///C:/work/report.docx>)에 저장했습니다."
+        );
+        // A plain path with spaces is found by taking in the following words.
+        assert_eq!(
+            link_paths("저장: C:\\My Files\\a b.txt 입니다", &exists),
+            "저장: [C:\\\\My Files\\\\a b.txt](<file:///C:/My%20Files/a%20b.txt>) 입니다"
         );
         // A plain path with a space is not cut back to its parent folder.
         assert_eq!(link_paths("see C:\\work\\My File.png now", &exists), "see C:\\work\\My File.png now");

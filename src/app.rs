@@ -275,7 +275,7 @@ impl App {
     /// `notes` are shown in the log at start (welcome, settings problems).
     fn new(cc: &eframe::CreationContext<'_>, config: Config, waker: Waker, gui_rx: Receiver<GuiMsg>, notes: Vec<Entry>) -> Self {
         ui::install_fonts(&cc.egui_ctx);
-        // Pictures in answers (local image files).
+        // Pictures in answers (files on this PC and on the web).
         egui_extras::install_image_loaders(&cc.egui_ctx);
         ui::set_theme(&cc.egui_ctx, config.ui.theme == "light");
         let _ = waker.ctx.set(cc.egui_ctx.clone());

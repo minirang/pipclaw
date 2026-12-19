@@ -149,6 +149,12 @@ fn file_tool(tool: &str, input: &Value) -> Option<(&'static str, Vec<String>)> {
     (!paths.is_empty()).then_some((verb, paths))
 }
 
+/// claude's own words for a turn or tool the user stopped.
+pub fn is_stop_notice(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("The user doesn't want to proceed with this tool use") || t.starts_with("[Request interrupted by user")
+}
+
 /// claude.ai pages a tool result points to (artifacts), in order, once each.
 fn artifact_links(text: &str) -> Vec<String> {
     static URL: std::sync::LazyLock<regex::Regex> =
@@ -179,6 +185,12 @@ fn pc_tool(tool: &str, input: &Value) -> Option<(String, String)> {
     };
     let (label, detail) = match tool {
         "screenshot" => ("Screenshot", String::new()),
+        "screens" => ("Displays", String::new()),
+        "zoom" => ("Zoom", format!("({}, {}) {}×{}", n("x"), n("y"), n("width"), n("height"))),
+        "wait_for_change" => (
+            "Wait for change",
+            input.get("timeout_ms").and_then(Value::as_f64).map(|ms| format!("up to {}s", (ms / 1000.0 * 10.0).round() / 10.0)).unwrap_or_default(),
+        ),
         "click" => {
             let mut d = at();
             if input.get("double").and_then(Value::as_bool) == Some(true) {
@@ -393,7 +405,12 @@ pub fn parse_line(line: &str) -> LineInfo {
                     continue;
                 }
                 if item.get("is_error").and_then(Value::as_bool) == Some(true) {
-                    info.items.push(Item::ToolError(truncate_chars(tool_result_text(item).trim(), 200)));
+                    let text = tool_result_text(item);
+                    // What claude says about a tool the user stopped is not an
+                    // error; the log says "Stopped" instead.
+                    if !is_stop_notice(&text) {
+                        info.items.push(Item::ToolError(truncate_chars(text.trim(), 200)));
+                    }
                 } else if let Some(png) =
                     item.get("content").and_then(Value::as_array).into_iter().flatten().find_map(image_block)
                 {
@@ -1014,6 +1031,27 @@ line").unwrap();
         }
         drop(kept);
     }
+    #[test]
+    fn a_stopped_tool_is_not_shown_as_an_error() {
+        let stopped = parse_line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."}]}}"#,
+        );
+        assert!(stopped.items.is_empty());
+        let real = parse_line(r#"{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"exit code 1"}]}}"#);
+        assert_eq!(real.items, vec![Item::ToolError("exit code 1".into())]);
+    }
+
+    #[test]
+    fn every_screen_tool_has_a_short_name() {
+        let tool = |name: &str, input: &str| {
+            let line = format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"mcp__pc__{name}","input":{input}}}]}}}}"#);
+            parse_line(&line).items
+        };
+        assert_eq!(tool("wait_for_change", r#"{"timeout_ms":4000}"#), vec![Item::Tool { name: "Wait for change".into(), detail: "up to 4s".into() }]);
+        assert_eq!(tool("zoom", r#"{"x":10,"y":20,"width":300,"height":200}"#), vec![Item::Tool { name: "Zoom".into(), detail: "(10, 20) 300×200".into() }]);
+        assert_eq!(tool("screens", "{}"), vec![Item::Tool { name: "Displays".into(), detail: String::new() }]);
+    }
+
     #[test]
     fn written_and_shared_files_become_file_rows() {
         let l = parse_line(

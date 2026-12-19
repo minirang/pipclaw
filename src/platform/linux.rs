@@ -17,9 +17,30 @@ pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
     std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ())
 }
 
-/// Open the folder holding `path`; does not wait.
+/// Show `path` in the file manager, selected (the desktop's FileManager1
+/// service: Nautilus, Dolphin, Nemo, …); without one, open the folder
+/// holding it. Does not wait.
 pub fn show_in_folder(path: &std::path::Path) -> std::io::Result<()> {
-    open_path(path.parent().unwrap_or(path))
+    let path = path.to_path_buf();
+    let folder = path.parent().unwrap_or(&path).to_path_buf();
+    if !path.exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not found"));
+    }
+    std::thread::spawn(move || {
+        let uri = format!("file://{}", path.display()).replace(' ', "%20");
+        let selected = std::process::Command::new("gdbus")
+            .args(["call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path", "/org/freedesktop/FileManager1"])
+            .args(["--method", "org.freedesktop.FileManager1.ShowItems", &format!("['{uri}']"), ""])
+            .stderr(std::process::Stdio::null())
+            .output()
+            // gdbus can exit 0 even when no file manager answered; a real
+            // reply prints "()".
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "()");
+        if !selected {
+            let _ = open_path(&folder);
+        }
+    });
+    Ok(())
 }
 
 /// No PATHEXT on Linux.
