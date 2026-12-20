@@ -363,6 +363,8 @@ pub struct State {
     pub sessions: Vec<SessionInfo>,
     /// A message typed but not sent when pipclaw was closed.
     pub draft: Option<Draft>,
+    /// Plan usage limits as last reported.
+    pub limits: Option<crate::limits::Limits>,
 }
 
 /// Unsent text and the conversation it was typed in (`None`: a new one).

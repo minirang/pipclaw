@@ -110,7 +110,7 @@ pub fn downscale(rgba: &[u8], w: u32, h: u32, iw: u32, ih: u32) -> Vec<u8> {
 /// Small grayscale thumbnail of an RGBA frame, for cheap comparisons.
 pub fn signature(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
     downscale(rgba, w, h, SIG_W.min(w), SIG_H.min(h))
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|p| ((p[0] as u32 * 3 + p[1] as u32 * 6 + p[2] as u32) / 10) as u8)
         .collect()
 }
@@ -184,7 +184,7 @@ pub fn decode_png(bytes: &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>)> {
         png::ColorType::Rgba => Ok((info.width, info.height, buf)),
         // Gray+alpha after EXPAND|ALPHA (e.g. from some Linux screenshot tools).
         png::ColorType::GrayscaleAlpha => {
-            let rgba = buf.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect();
+            let rgba = buf.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect();
             Ok((info.width, info.height, rgba))
         }
         other => anyhow::bail!("unexpected PNG color type {other:?}"),

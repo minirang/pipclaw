@@ -352,7 +352,7 @@ pub fn capture(m: &super::Monitor) -> anyhow::Result<Vec<u8>> {
             lines == h,
             "the screen cannot be captured right now (locked screen, sign-in or UAC prompt, or display off)"
         );
-        for px in buf.chunks_exact_mut(4) {
+        for px in buf.as_chunks_mut::<4>().0 {
             px.swap(0, 2); // BGRA → RGBA
             px[3] = 255;
         }

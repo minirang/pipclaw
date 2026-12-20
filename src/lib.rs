@@ -6,6 +6,7 @@ pub mod approval;
 pub mod policy;
 pub mod ipc;
 pub mod history;
+pub mod limits;
 pub mod hook;
 pub mod action;
 pub mod stt;

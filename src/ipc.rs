@@ -130,13 +130,13 @@ pub fn serve(
                 let Ok(req) = serde_json::from_str::<Request>(line.trim()) else {
                     return;
                 };
-                if let Some(resp) = handler(req) {
-                    if let Ok(mut s) = serde_json::to_string(&resp) {
-                        s.push('\n');
-                        let conn = reader.get_mut();
-                        let _ = conn.write_all(s.as_bytes());
-                        let _ = conn.flush();
-                    }
+                if let Some(resp) = handler(req)
+                    && let Ok(mut s) = serde_json::to_string(&resp)
+                {
+                    s.push('\n');
+                    let conn = reader.get_mut();
+                    let _ = conn.write_all(s.as_bytes());
+                    let _ = conn.flush();
                 }
             });
         }

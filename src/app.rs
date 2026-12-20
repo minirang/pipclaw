@@ -134,6 +134,8 @@ pub struct App {
     speaker: Option<std::process::Child>,
     /// Log entry being read aloud.
     speaking: Option<usize>,
+    /// A usage-limit check running in the background.
+    limit_check: Option<Receiver<anyhow::Result<Vec<crate::limits::Window>>>>,
     /// When Stop asked claude to end the turn; it is killed if it doesn't.
     stopping: Option<Instant>,
     last_height: f32,
@@ -372,6 +374,7 @@ impl App {
             view: timeline::View::default(),
             speaker: None,
             speaking: None,
+            limit_check: None,
             stopping: None,
             last_height: -1.0,
             last_resize_cmd: Instant::now(),
@@ -930,6 +933,49 @@ impl App {
         self.speaking = None;
     }
 
+    /// A fresh usage report: shown at once, saved when it says something new.
+    fn set_limits(&mut self, windows: Vec<crate::limits::Window>) {
+        let changed = self.state.limits.as_ref().is_none_or(|l| l.windows != windows);
+        self.state.limits = Some(crate::limits::Limits { windows, at: crate::config::now_secs() });
+        if changed && let Err(e) = self.state.save() {
+            self.show_error(format!("Could not save the session list: {e}"));
+        }
+    }
+
+    /// Ask for a fresh usage report in the background.
+    fn check_limits(&mut self) {
+        if self.limit_check.is_some() {
+            return;
+        }
+        let claude = match check_claude(&self.config) {
+            Ok(p) => p,
+            Err(e) => return self.show_error(e),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::limits::check(&claude));
+            ctx.request_repaint();
+        });
+        self.limit_check = Some(rx);
+    }
+
+    fn poll_limit_check(&mut self) {
+        let Some(rx) = &self.limit_check else { return };
+        match rx.try_recv() {
+            Ok(Ok(w)) => {
+                self.limit_check = None;
+                self.set_limits(w);
+            }
+            Ok(Err(e)) => {
+                self.limit_check = None;
+                self.show_error(format!("Could not check the usage limits: {e:#}"));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.limit_check = None,
+        }
+    }
+
     /// Notice when reading aloud has finished by itself.
     fn poll_speech(&mut self) {
         let Some(c) = self.speaker.as_mut() else { return };
@@ -1105,6 +1151,9 @@ impl App {
                         }
                     }
                     self.saw_result |= info.is_result;
+                    if let Some(w) = info.limits {
+                        self.set_limits(w);
+                    }
                     for item in info.items {
                         match item {
                             claude::Item::Screenshot(png) => self.push_screenshot(&png),
@@ -1349,7 +1398,15 @@ impl App {
             ui.spacing_mut().item_spacing.x = 10.0;
             // Everything here shrinks to the window: a row wider than the
             // window would widen the whole layout and push the log off screen.
-            let time_w = 46.0;
+            // The right end: elapsed time, then the usage limits.
+            let now = crate::config::now_secs();
+            let limits_text = match (&self.limit_check, &self.state.limits) {
+                (Some(_), _) => "Checking…".to_string(),
+                (None, Some(l)) => l.summary(now),
+                (None, None) => "Limits".to_string(),
+            };
+            let limits_w = (ui::chip_text_width(ui, &limits_text) + 18.0).min(150.0);
+            let time_w = 46.0 + limits_w + 10.0;
             let room = (ui.available_width() - time_w).max(80.0);
             let (label, color) = match self.state.current() {
                 Some(s) => (s.title.trim().to_string(), ui::pal().accent),
@@ -1388,6 +1445,17 @@ impl App {
                     (_, _, Some(d)) => format!("{:.1}s", d.as_secs_f32()),
                     _ => String::new(),
                 };
+                let (color, tip) = match &self.state.limits {
+                    Some(l) => {
+                        let high = l.highest(now);
+                        let color = if high >= 0.95 { ui::pal().red } else if high >= 0.8 { ui::pal().amber } else { ui::pal().dim };
+                        (color, format!("Plan usage\n{}\nClick to check now (a tiny request)", l.details(now)))
+                    }
+                    None => (ui::pal().faint, "Plan usage limits show up after Claude works here.\nClick to check now (a tiny request)".to_string()),
+                };
+                if ui::chip_fit(ui, ChipLead::Icon(Icon::Gauge), &limits_text, color, &tip, limits_w).clicked() {
+                    self.check_limits();
+                }
                 if !t.is_empty() {
                     ui.label(egui::RichText::new(t).font(ui::mono(11.5)).color(ui::pal().faint));
                 }
@@ -1624,6 +1692,29 @@ impl App {
                 }
                 ui.end_row();
 
+                label(ui, "Plan usage");
+                ui.horizontal(|ui| {
+                    let now = crate::config::now_secs();
+                    match &self.state.limits {
+                        Some(l) => {
+                            ui.add(egui::Label::new(egui::RichText::new(l.summary(now)).font(ui::font(12.5)).color(ui::pal().text)))
+                                .on_hover_text(l.details(now));
+                        }
+                        None => {
+                            ui.label(egui::RichText::new("Not known yet").font(ui::font(12.0)).color(ui::pal().faint));
+                        }
+                    }
+                    let checking = self.limit_check.is_some();
+                    if small_btn(ui, if checking { "Checking…" } else { "Check now" })
+                        .on_hover_text("Ask Claude for the current 5-hour and weekly usage (a tiny request)")
+                        .clicked()
+                        && !checking
+                    {
+                        self.check_limits();
+                    }
+                });
+                ui.end_row();
+
                 label(ui, "Working folder");
                 ui.horizontal(|ui| {
                     field(ui, &mut d.workdir, "Your home folder", (wide - 70.0).max(60.0))
@@ -1772,6 +1863,7 @@ impl eframe::App for App {
         self.drain_gui();
         self.poll_stt();
         self.poll_speech();
+        self.poll_limit_check();
         self.warm_up();
         // An interrupted turn that does not end in time is killed.
         if let Some(t) = self.stopping {

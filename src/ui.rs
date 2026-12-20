@@ -192,6 +192,8 @@ pub enum Icon {
     Cross,
     Chevron,
     Minus,
+    /// A half dial with a needle (usage limits).
+    Gauge,
 }
 
 fn arc(center: Pos2, r: f32, from: f32, to: f32) -> Vec<Pos2> {
@@ -270,6 +272,11 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             let r = s * 0.30;
             p.line_segment([c - vec2(r, 0.0), c + vec2(r, 0.0)], st);
         }
+        Icon::Gauge => {
+            let base = c + vec2(0.0, s * 0.18);
+            p.add(Shape::line(arc(base, s * 0.40, PI, TAU), st));
+            p.line_segment([base, base + Vec2::angled(-PI * 0.30) * s * 0.30], st);
+        }
         Icon::Chevron => {
             let r = s * 0.18;
             p.add(Shape::line(vec![c + vec2(-r, -r * 2.0), c + vec2(r, 0.0), c + vec2(-r, r * 2.0)], st));
@@ -306,6 +313,11 @@ pub fn chip(ui: &mut Ui, lead: ChipLead, text: &str, color: Color32, tooltip: &s
 }
 
 /// One line of `text`, cut with "…" to fit `max_w`.
+/// How wide a chip label is drawn, for laying out a row before drawing it.
+pub fn chip_text_width(ui: &Ui, text: &str) -> f32 {
+    fitted(ui, text, pal().text, f32::INFINITY).size().x
+}
+
 fn fitted(ui: &Ui, text: &str, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font(12.0), color);
     job.wrap = egui::text::TextWrapping { max_width: max_w.max(1.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };

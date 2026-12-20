@@ -38,7 +38,7 @@ pub fn speakable(text: &str) -> String {
         .char_indices()
         .filter(|(_, c)| matches!(c, '.' | '!' | '?' | '。'))
         .map(|(i, c)| i + c.len_utf8())
-        .last();
+        .next_back();
     match end {
         Some(e) if cut[..e].chars().count() > MAX_CHARS / 2 => cut[..e].to_string(),
         _ => format!("{cut}…"),

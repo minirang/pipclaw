@@ -265,6 +265,8 @@ impl ResultMeta {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LineInfo {
     pub session_id: Option<String>,
+    /// Plan usage limits, when the line reports them.
+    pub limits: Option<Vec<crate::limits::Window>>,
     pub items: Vec<Item>,
     pub is_result: bool,
 }
@@ -420,6 +422,12 @@ pub fn parse_line(line: &str) -> LineInfo {
                         info.items.push(Item::Link { label: "Artifact".into(), url });
                     }
                 }
+            }
+        }
+        Some("rate_limit_event") => {
+            let windows = v.get("rate_limit_info").map(crate::limits::parse).unwrap_or_default();
+            if !windows.is_empty() {
+                info.limits = Some(windows);
             }
         }
         Some("result") => {
@@ -1031,6 +1039,17 @@ line").unwrap();
         }
         drop(kept);
     }
+    #[test]
+    fn usage_limits_in_the_stream_are_picked_up() {
+        let l = parse_line(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":1797783600,"status":"allowed"},"seven_day":{"utilization":0.59,"resetsAt":1798243200,"status":"allowed"}}},"session_id":"s"}"#,
+        );
+        let w = l.limits.expect("limits");
+        assert_eq!(w.len(), 2);
+        assert_eq!((w[0].name.as_str(), w[0].used, w[0].resets_at), ("five_hour", 0.5, 1797783600));
+        assert!(l.items.is_empty(), "nothing extra in the log");
+    }
+
     #[test]
     fn a_stopped_tool_is_not_shown_as_an_error() {
         let stopped = parse_line(
