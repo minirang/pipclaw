@@ -134,6 +134,8 @@ pub struct App {
     speaker: Option<std::process::Child>,
     /// Log entry being read aloud.
     speaking: Option<usize>,
+    /// Whether the window had the keyboard last frame.
+    was_focused: bool,
     /// A usage-limit check running in the background.
     limit_check: Option<Receiver<anyhow::Result<Vec<crate::limits::Window>>>>,
     /// When Stop asked claude to end the turn; it is killed if it doesn't.
@@ -374,6 +376,7 @@ impl App {
             view: timeline::View::default(),
             speaker: None,
             speaking: None,
+            was_focused: false,
             limit_check: None,
             stopping: None,
             last_height: -1.0,
@@ -398,6 +401,8 @@ impl App {
         if app.tracks_position() {
             // What was typed but not sent when pipclaw was last closed.
             app.input = app.state.take_draft();
+            // Still on file until it is sent, in case pipclaw ends abruptly.
+            app.state.keep_draft(&app.input);
         }
         if app.state.session_id.is_some() {
             // Startup warnings (e.g. a hotkey in use) go after the past
@@ -485,19 +490,21 @@ impl App {
         self.push(Entry::Screenshot(Some(crate::timeline::Thumb(tex))));
     }
 
-    /// Show an error where the user can see it (an idle bar hides the log).
-    /// Open a file or folder Claude made or mentioned (or show it in its folder).
+    /// Open a file or folder Claude made or mentioned (or show it in its
+    /// folder, which is also what a program gets: a link must not run it).
     fn open_local(&mut self, path: &std::path::Path, in_folder: bool) {
         if !path.exists() {
             self.show_error(format!("It is no longer there: {}", path.display()));
             return;
         }
+        let in_folder = in_folder || (path.is_file() && timeline::is_program(path));
         let done = if in_folder { crate::platform::show_in_folder(path) } else { crate::platform::open_path(path) };
         if let Err(e) = done {
             self.show_error(format!("Could not open {}: {e}", path.display()));
         }
     }
 
+    /// Show an error where the user can see it (an idle bar hides the log).
     fn show_error(&mut self, text: impl Into<String>) {
         self.push(Entry::Error(text.into()));
         self.expand();
@@ -882,6 +889,7 @@ impl App {
         self.run_cwd = launch.cwd.clone();
         self.run_prompt = prompt.clone();
         self.run_remembered = false;
+        self.state.draft = None;
         // Reuse the claude that is already up (warm, or idle after the last
         // turn); otherwise start one. A dead pipe means it went away meanwhile:
         // start a fresh one once.
@@ -912,7 +920,6 @@ impl App {
         }
     }
 
-    /// Read `text` aloud, replacing anything still being read.
     /// Read log entry `index` aloud, replacing anything still being read.
     fn say(&mut self, index: usize, text: &str) {
         self.hush();
@@ -1054,13 +1061,31 @@ impl App {
 
     /// "Stopped" in the log, in place of a "Stopping…" left by `stop`.
     fn stopped_entry(&mut self) {
+        self.drop_stopping_entry();
+        self.push(Entry::Info("Stopped".into()));
+    }
+
+    fn drop_stopping_entry(&mut self) {
         // Text may have streamed in after it, so look back a little.
         let tail = self.log.len().saturating_sub(50);
         if let Some(i) = self.log[tail..].iter().rposition(|e| matches!(e, Entry::Info(t) if t == "Stopping…")) {
             self.log.remove(tail + i);
             self.view.reset();
         }
-        self.push(Entry::Info("Stopped".into()));
+    }
+
+    /// Save an unsent message when the user turns to another window (never
+    /// while typing), so it survives Windows shutting down or a crash.
+    fn save_draft_on_blur(&mut self, focused: bool) {
+        let left = std::mem::replace(&mut self.was_focused, focused) && !focused;
+        if !left || !self.tracks_position() {
+            return;
+        }
+        let before = self.state.draft.clone();
+        self.state.keep_draft(&self.input);
+        if self.state.draft != before {
+            let _ = self.state.save();
+        }
     }
 
     fn new_session(&mut self) {
@@ -1116,6 +1141,27 @@ impl App {
         }
     }
 
+    /// The conversation to continue no longer exists: drop it, so the next
+    /// message starts a new one, and give the message back to send again.
+    fn recover_stale_session(&mut self) {
+        if !self.resumed || !claude::is_stale_session_error(&self.stderr_buf) {
+            return;
+        }
+        self.resumed = false;
+        self.warm_failed = None;
+        if let Some(id) = self.state.session_id.clone() {
+            self.state.forget(&id);
+        }
+        if let Err(e) = self.state.save() {
+            self.push(Entry::Error(format!("Could not save the session list: {e}")));
+        }
+        self.push(Entry::Notice("The previous session could not be found, so the next message starts a new one. Your message is back in the box; press Enter to send it.".into()));
+        if self.input.trim().is_empty() {
+            self.input = self.run_prompt.clone();
+            self.focus_input.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn drain_events(&mut self) {
         let mut events = Vec::new();
         if let Some(h) = &self.run {
@@ -1128,10 +1174,17 @@ impl App {
             if !running {
                 // An idle claude has nothing to report; if it ended, it is gone
                 // and the next prompt starts a new one.
-                if let RunEvent::Exited(_) = ev {
-                    self.warm_failed = Some(self.run_key.clone());
-                    self.run = None;
-                    self.idle_since = None;
+                match ev {
+                    RunEvent::Exited(_) => {
+                        self.warm_failed = Some(self.run_key.clone());
+                        self.run = None;
+                        self.idle_since = None;
+                        // A session that is gone ends with an error result
+                        // first, so the turn is over by the time it exits.
+                        self.recover_stale_session();
+                    }
+                    RunEvent::Stderr(e) if self.resumed && claude::is_stale_session_error(&e) => self.stderr_buf.push_str(&e),
+                    _ => {}
                 }
                 continue;
             }
@@ -1159,10 +1212,16 @@ impl App {
                             claude::Item::Screenshot(png) => self.push_screenshot(&png),
                             claude::Item::Result { text, meta, is_error } => {
                                 // An interrupted turn ends with an error result: that was the user.
-                                if self.stopping.take().is_some() && is_error {
-                                    self.stopped_entry();
-                                    continue;
+                                if self.stopping.take().is_some() {
+                                    if is_error {
+                                        self.stopped_entry();
+                                        continue;
+                                    }
+                                    // It finished just before the stop reached it.
+                                    self.drop_stopping_entry();
                                 }
+                                // An answer means the session exists.
+                                self.resumed &= is_error;
                                 // The result repeats the last assistant text; show it once.
                                 if let Some(Entry::Text(t)) = self.log.last()
                                     && t.trim() == text.trim()
@@ -1212,21 +1271,16 @@ impl App {
                     self.push(Entry::Stderr(s));
                 }
                 RunEvent::Exited(code) => {
+                    if self.stopping.take().is_some() {
+                        self.drop_stopping_entry();
+                    }
                     if let Some(m) = exit_message(code, self.saw_result) {
                         self.push(Entry::Error(m));
                         if let Some(p) = claude::diagnose(&self.stderr_buf, crate::config::now_secs()) {
                             self.push(Entry::Notice(p.message()));
                         }
                     }
-                    if self.resumed && claude::is_stale_session_error(&self.stderr_buf) {
-                        if let Some(id) = self.state.session_id.clone() {
-                            self.state.forget(&id);
-                        }
-                        if let Err(e) = self.state.save() {
-                            self.push(Entry::Error(format!("Could not save the session list: {e}")));
-                        }
-                        self.push(Entry::Notice("The previous session could not be found, so a new one was started. Please send your message again.".into()));
-                    }
+                    self.recover_stale_session();
                     self.run = None;
                     self.end_turn();
                     self.idle_since = None;
@@ -1865,6 +1919,7 @@ impl eframe::App for App {
         self.poll_speech();
         self.poll_limit_check();
         self.warm_up();
+        self.save_draft_on_blur(ui.input(|i| i.focused));
         // An interrupted turn that does not end in time is killed.
         if let Some(t) = self.stopping {
             if self.mode != Mode::Running {
@@ -2042,7 +2097,7 @@ impl eframe::App for App {
         if !self.tracks_position() {
             return;
         }
-        // Keep an unsent message for next time; saved only here, not while typing.
+        // Keep an unsent message for next time.
         self.state.keep_draft(&self.input);
         let _ = self.state.save();
         if let Some(p) = self.last_outer

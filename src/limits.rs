@@ -124,6 +124,29 @@ impl Limits {
     }
 }
 
+/// How long a check may take before it is given up (it normally takes 2-3 s).
+const CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// What `cmd` prints; it is killed if it isn't done within `limit`.
+fn output_within(mut cmd: std::process::Command, limit: std::time::Duration) -> anyhow::Result<String> {
+    use std::io::Read;
+    let mut child = cmd.stdout(std::process::Stdio::piped()).spawn().map_err(|e| anyhow::anyhow!("cannot start claude: {e}"))?;
+    let mut out = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no output from claude"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let got = rx.recv_timeout(limit);
+    if got.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let buf = got.map_err(|_| anyhow::anyhow!("Claude did not answer in {} seconds", limit.as_secs()))?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Ask Claude for a fresh report with the smallest request there is (a tiny
 /// model, no tools, nothing saved), as plan usage changes from other apps too.
 pub fn check(claude: &std::path::Path) -> anyhow::Result<Vec<Window>> {
@@ -135,8 +158,7 @@ pub fn check(claude: &std::path::Path) -> anyhow::Result<Vec<Window>> {
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     crate::platform::no_console(&mut cmd);
-    let out = cmd.output().map_err(|e| anyhow::anyhow!("cannot start claude: {e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = output_within(cmd, CHECK_LIMIT)?;
     text.lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|v| v.get("type").and_then(Value::as_str) == Some("rate_limit_event"))
@@ -178,6 +200,20 @@ mod tests {
         assert_eq!(parse(&old), vec![Window { name: "seven_day".into(), used: 0.2, resets_at: 50 }]);
         assert_eq!(names("seven_day_opus"), ("Week Opus".to_string(), "Weekly (Opus)".to_string()));
         assert!(parse(&json!({"status":"allowed"})).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_check_that_hangs_is_given_up() {
+        let mut slow = std::process::Command::new("ping");
+        slow.args(["-n", "30", "127.0.0.1"]);
+        let t = std::time::Instant::now();
+        let e = output_within(slow, std::time::Duration::from_millis(500)).unwrap_err();
+        assert!(e.to_string().contains("did not answer"), "{e}");
+        assert!(t.elapsed().as_secs() < 5);
+        let mut quick = std::process::Command::new("cmd");
+        quick.args(["/C", "echo hi"]);
+        assert_eq!(output_within(quick, std::time::Duration::from_secs(10)).unwrap().trim(), "hi");
     }
 
     #[test]

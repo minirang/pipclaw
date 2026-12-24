@@ -363,6 +363,11 @@ pub fn parse_line(line: &str) -> LineInfo {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return LineInfo { items: vec![Item::Raw(truncate_chars(line, 200))], ..Default::default() };
     };
+    parse_value(&v)
+}
+
+/// `parse_line` for a line that is parsed already.
+pub fn parse_value(v: &Value) -> LineInfo {
     let mut info = LineInfo {
         session_id: v.get("session_id").and_then(Value::as_str).map(String::from),
         ..Default::default()

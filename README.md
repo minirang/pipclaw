@@ -16,8 +16,10 @@ pipclaw is a lightweight PIP (picture-in-picture) launcher for [Claude Code](htt
 | | |
 |---|---|
 | PIP window | Borderless, always on top. Show/hide hotkey, hide to tray, dark/light theme, adjustable opacity, resizable from the bottom-right corner (within limits) |
-| Answers | Copy or read any answer aloud (and stop or replay it); Stop ends the current task but keeps the conversation and what Claude opened |
-| Conversations | Continue sessions, list of recent conversations, past messages, tool calls and thinking (reopening shows where you left off), model picker |
+| Answers | Copy any message, read any answer aloud (and stop or replay it); Stop ends the current task but keeps the conversation and what Claude opened |
+| Files and pictures | Pictures in answers are shown; file paths open the file (programs are shown in their folder, never run); files Claude wrote and published artifacts get a row to open them |
+| Conversations | Continue sessions, list of recent conversations, past messages, tool calls and thinking (reopening shows where you left off, and "Show earlier" goes back to the start), unsent text is kept, model picker |
+| Plan usage | How much of the 5-hour and weekly limits is used and when they reset, in the status row and the settings (Claude subscriptions) |
 | Screen control | Built-in MCP server: screenshots of any display, app controls read as text (Windows), zoom for small text, click, type, keys, scroll, short action batches, windows, open, speak, listen. Actions return the screen once it has settled |
 | Quick replies | claude keeps running between messages and starts while you type, so a reply does not wait for it to load |
 | Security hook | Every tool call is checked against rules. Dangerous actions are blocked, risky ones need your approval, and any failure blocks |

@@ -441,20 +441,19 @@ impl State {
         platform::config_dir().join("state.toml")
     }
 
+    /// The saved state; a file that can't be read is set aside (not
+    /// overwritten by the next save), so its conversation list isn't lost.
     pub fn load() -> State {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|t| toml::from_str(&t).ok())
-            .unwrap_or_default()
+        let path = Self::path();
+        let Ok(text) = std::fs::read_to_string(&path) else { return State::default() };
+        toml::from_str(&text).unwrap_or_else(|_| {
+            let _ = std::fs::rename(&path, path.with_file_name(format!("state.unreadable-{}.toml", now_secs())));
+            State::default()
+        })
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = Self::path();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(path, toml::to_string_pretty(self)?)?;
-        Ok(())
+        write_atomic(&Self::path(), &toml::to_string_pretty(self)?)
     }
 }
 
@@ -740,6 +739,22 @@ ask = [\"mine\"]
         let s: State = toml::from_str("session_id = \"abc\"").unwrap();
         assert_eq!(s.session_id.as_deref(), Some("abc"));
         assert!(s.sessions.is_empty());
+    }
+
+    #[test]
+    fn a_broken_state_file_is_kept_aside() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: serialized by ENV_LOCK, like the other tests that set it.
+        unsafe { std::env::set_var("PIPCLAW_CONFIG_DIR", dir.path()) };
+        std::fs::write(dir.path().join("state.toml"), "session_id = \"abc").unwrap();
+        let s = State::load();
+        s.save().unwrap();
+        unsafe { std::env::remove_var("PIPCLAW_CONFIG_DIR") };
+        assert_eq!(s, State::default());
+        let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(names.iter().any(|n| n.starts_with("state.unreadable-")), "{names:?}");
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
     }
 
     #[test]

@@ -109,7 +109,9 @@ fn linked_cached(text: &str) -> std::rc::Rc<str> {
         if d.len() > 2000 {
             d.clear();
         }
-        let t: std::rc::Rc<str> = link_paths(text, &|p| p.exists()).into();
+        // Looking for a file on a network share would connect to that server
+        // (and sign in to it) just because an answer mentions it.
+        let t: std::rc::Rc<str> = link_paths(text, &|p| !is_network_path(p) && p.exists()).into();
         d.insert(text.to_string(), t.clone());
         t
     })
@@ -153,6 +155,10 @@ pub fn link_paths(text: &str, exists: &dyn Fn(&std::path::Path) -> bool) -> Stri
             if c.name("md").is_some() {
                 let dest = MD.captures(all).map(|x| (x[1].to_string(), x[2].trim().trim_start_matches('<').trim_end_matches('>').to_string()));
                 match dest {
+                    // A picture is loaded without a click: not from a network share.
+                    Some((label, dest)) if label.starts_with('!') && local_path(&dest).is_some_and(|p| is_network_path(&p)) => {
+                        out.push_str(&format!("{}(<{}>)", &label[1..], file_uri(&dest)));
+                    }
                     Some((label, dest)) if is_local_path(&dest) => out.push_str(&format!("{label}(<{}>)", file_uri(&dest))),
                     _ => out.push_str(all),
                 }
@@ -222,6 +228,25 @@ fn is_local_path(s: &str) -> bool {
         || (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
         || s.starts_with("\\\\")
         || (s.starts_with('/') && !s.starts_with("//"))
+}
+
+/// A path on another computer (`\\\\server\\share`).
+pub fn is_network_path(p: &std::path::Path) -> bool {
+    let s = p.to_string_lossy().replace('/', "\\");
+    // `\\?\C:\…` is this PC's own long form.
+    cfg!(windows) && s.starts_with("\\\\") && !(s.starts_with("\\\\?\\") && !s.to_lowercase().starts_with("\\\\?\\unc"))
+}
+
+/// Files that would run something when opened: a link may be labelled as
+/// anything, so these are shown in their folder instead.
+pub fn is_program(p: &std::path::Path) -> bool {
+    const RUNS: &[&str] = &[
+        "exe", "com", "scr", "pif", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "msi", "msp", "msix", "appx",
+        "appinstaller", "reg", "lnk", "url", "cpl", "jar", "sh", "desktop", "appimage",
+    ];
+    // Windows ignores trailing dots and spaces: "a.exe." runs a.exe.
+    let name = p.file_name().map(|n| n.to_string_lossy().trim_end_matches(['.', ' ']).to_lowercase()).unwrap_or_default();
+    name.rsplit_once('.').is_some_and(|(_, e)| RUNS.contains(&e))
 }
 
 /// `file:///` address of a local path.
@@ -748,6 +773,32 @@ mod tests {
         assert_eq!(link_paths("`C:\\nope\\x.txt`", &exists), "`C:\\nope\\x.txt`");
         let block = "```\nC:\\work\\report.docx\n```\n";
         assert_eq!(link_paths(block, &exists), block);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_shares_are_never_touched_without_a_click() {
+        use std::path::Path;
+        assert!(is_network_path(Path::new(r"\\evil\share\a.png")));
+        assert!(is_network_path(Path::new("//evil/share/a.png")));
+        assert!(!is_network_path(Path::new(r"C:\work\a.png")));
+        assert!(!is_network_path(Path::new(r"\\?\C:\work\a.png")));
+        for img in [r"![x](\\evil\share\a.png)", "![x](file://evil/share/a.png)"] {
+            let t = link_paths(img, &|_| true);
+            assert!(t.starts_with("[x]("), "a link, not a picture: {t}");
+        }
+        assert!(link_paths("![x](C:\\work\\a.png)", &|_| true).starts_with("![x]("));
+    }
+
+    #[test]
+    fn programs_are_told_from_documents() {
+        use std::path::Path;
+        for p in ["C:/a/setup.EXE", "C:/a/run.bat", "C:/a/x.ps1", "C:/a/x.exe.", "C:/a/report.pdf.lnk"] {
+            assert!(is_program(Path::new(p)), "{p}");
+        }
+        for p in ["C:/a/report.pdf", "C:/a/chart.html", "C:/a/exe", "C:/a/notes.txt"] {
+            assert!(!is_program(Path::new(p)), "{p}");
+        }
     }
 
     #[test]

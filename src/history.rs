@@ -79,10 +79,10 @@ pub fn parse_transcript_line(line: &str) -> Vec<Entry> {
             if let Some(t) = typed.filter(|t| is_typed_prompt(t)) {
                 return vec![Entry::User(t.trim().to_string())];
             }
-            to_entries(claude::parse_line(line).items)
+            to_entries(claude::parse_value(&v).items)
         }
         // "system" lines show only where the conversation was compacted.
-        Some("assistant" | "system") => to_entries(claude::parse_line(line).items),
+        Some("assistant" | "system") => to_entries(claude::parse_value(&v).items),
         _ => Vec::new(),
     }
 }
